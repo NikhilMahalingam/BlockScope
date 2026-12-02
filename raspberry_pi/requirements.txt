@@ -1,9 +1,25 @@
-adafruit-blinka
+# I2C communication
+Adafruit-Blinka
+
+# Environmental sensors
 adafruit-circuitpython-ads1x15
 adafruit-circuitpython-bme680
-adafruit-circuitpython-ssd1306
-# OpenCV is installed through apt (python3-opencv); use --system-site-packages.
 
+# OLED display
+adafruit-circuitpython-ssd1306
+Pillow
+
+# Audio acquisition and signal processing
 numpy
 scipy
 sounddevice
+
+# YAMNet audio classification
+tensorflow
+tensorflow-hub
+
+# Camera capture and processing
+opencv-python-headless
+
+# Live video streaming
+Flask
