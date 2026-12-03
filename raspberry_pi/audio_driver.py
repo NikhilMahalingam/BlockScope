@@ -6,6 +6,8 @@ import time
 from datetime import datetime, timezone
 
 import numpy as np
+from scipy.signal import resample_poly
+
 import config as c
 
 
@@ -23,7 +25,6 @@ def offer_latest(q, item):
 
 def model_window(samples, rate):
     if rate != c.AUDIO_MODEL_RATE:
-        from scipy.signal import resample_poly
         g = math.gcd(rate, c.AUDIO_MODEL_RATE)
         samples = resample_poly(samples, c.AUDIO_MODEL_RATE // g, rate // g)
     target = round(c.AUDIO_WINDOW_SECONDS * c.AUDIO_MODEL_RATE)
@@ -111,7 +112,8 @@ def inference_worker(stop, pending, publish, handler, classifier=None, detector=
         try:
             samples, rate, stamp, captured_at, seq = pending.get(timeout=.2)
         except queue.Empty:
-            if detector is not None and detector.last_t is not None and time.monotonic()-detector.last_t > 2.0:
+            if (detector is not None and detector.last_t is not None
+                    and time.monotonic() - detector.last_t > c.AUDIO_STALE_SECONDS):
                 dispatch(detector.expire())
             continue
         try:

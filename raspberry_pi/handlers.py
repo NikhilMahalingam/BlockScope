@@ -16,9 +16,13 @@ def handle_bme688(reading):
     pass
 
 
-def handle_microphone(reading):
-    # TODO: sound activity detection
+def handle_audio(waveform, sample_rate, timestamp):
+    # Optional processing after the classifier and event detector.
     pass
+
+
+def report_event(event):
+    print(json.dumps(event), flush=True)
 
 
 def handle_camera(frame, timestamp):

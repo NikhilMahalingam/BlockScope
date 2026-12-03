@@ -1,30 +1,53 @@
-"""Local TF Hub YAMNet; all 521 scores, never just top-k."""
+"""Run pretrained YAMNet locally on normalized 16 kHz mono audio."""
 import csv
+
 import numpy as np
+
 from event_config import RULES
 
+YAMNET_HANDLE = 'https://www.kaggle.com/models/google/yamnet/TensorFlow2/yamnet/1'
+CLASS_COUNT = 521
+
+
 class Yamnet:
-    def __init__(self):
-        import tensorflow_hub as hub
-        self.model = hub.load('https://tfhub.dev/google/yamnet/1')
-        path = self.model.class_map_path().numpy().decode('utf-8')
-        with open(path, newline='', encoding='utf-8') as f:
-            rows = sorted(csv.DictReader(f), key=lambda r: int(r['index']))
+    def __init__(self, model_handle=YAMNET_HANDLE):
+        try:
+            import tensorflow_hub as hub
+        except ImportError as exc:
+            raise RuntimeError(
+                f'YAMNet requires TensorFlow and TensorFlow Hub: {exc}. '
+                'Run python -m pip install tensorflow tensorflow-hub "setuptools<82".'
+            ) from exc
+
+        try:
+            self.model = hub.load(model_handle)
+        except Exception as exc:
+            raise RuntimeError(f'Could not load YAMNet from {model_handle}: {exc}') from exc
+
+        class_map = self.model.class_map_path().numpy().decode('utf-8')
+        with open(class_map, newline='', encoding='utf-8') as file:
+            rows = sorted(csv.DictReader(file), key=lambda row: int(row['index']))
         self.labels = [row['display_name'] for row in rows]
-        if len(self.labels) != 521 or [int(r['index']) for r in rows] != list(range(521)):
+        if ([int(row['index']) for row in rows] != list(range(CLASS_COUNT))
+                or len(set(self.labels)) != CLASS_COUNT):
             raise ValueError('Unexpected YAMNet class map')
-        missing = {label for rule in RULES.values() for label in rule.labels} - set(self.labels)
+        missing = {label for rule in RULES.values() for label in rule.labels}.difference(self.labels)
         if missing:
-            raise ValueError(f'Missing target labels: {missing}')
+            raise ValueError(f'Missing YAMNet labels: {", ".join(sorted(missing))}')
 
     def __call__(self, waveform):
-        if waveform.shape != (15600,):
-            raise ValueError(f'Expected 15600 samples, got {waveform.shape}')
+        waveform = np.asarray(waveform, dtype=np.float32)
+        if waveform.ndim != 1 or not waveform.size:
+            raise ValueError('YAMNet needs a nonempty mono waveform')
+        if not np.isfinite(waveform).all() or np.any(np.abs(waveform) > 1):
+            raise ValueError('YAMNet samples must be finite and normalized to [-1, 1]')
+
         scores, _, _ = self.model(waveform)
         scores = np.asarray(scores)
-        if scores.shape != (1, 521):
+        if scores.ndim != 2 or not scores.shape[0] or scores.shape[1] != CLASS_COUNT:
             raise ValueError(f'Unexpected YAMNet output shape {scores.shape}')
-        return dict(zip(self.labels, map(float, scores[0])))
+        return dict(zip(self.labels, map(float, scores.mean(axis=0))))
+
 
 class MockYamnet:
     """Synthetic scores only; no actual sound recognition. Repeatable demo."""

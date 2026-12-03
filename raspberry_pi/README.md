@@ -82,28 +82,35 @@ Target intervals: gas 1 s, BME 2 s, display 2 s, numeric fusion 1 s, audio windo
 
 ## Optional sound classification
 
-The default handler is a placeholder. For a full pretrained model, an optional YAMNet adapter is included. On a compatible 64-bit OS/Python environment with TensorFlow wheels available:
+On a 64-bit OS with compatible [TensorFlow wheels](https://www.tensorflow.org/install/pip), run these commands from `raspberry_pi/` in your Python environment. TensorFlow Hub 0.16.1 uses `pkg_resources`, which [Setuptools removed in version 82](https://setuptools.pypa.io/en/stable/deprecated/pkg_resources.html).
 
 ```sh
-pip install tensorflow tensorflow-hub
-python main.py --audio-device 2 --yamnet  # replace 2 with your input index
+python -m pip install numpy scipy sounddevice tensorflow tensorflow-hub "setuptools<82"
+python main.py --list-audio
+python main.py --audio-only --audio-device 2 --yamnet  # replace 2 with your USB input index
 ```
 
-The model is downloaded on first startup from TensorFlow Hub. The classifier evaluates all 521 scores by exact class label. Top five scores are included in the microphone dictionary for debugging, alongside active events and transitions. Scores are not calibrated probabilities. Inference runs locally in the processing worker. No raw audio is sent to the model host. TensorFlow installation and actual model inference have not been tested on the Pi; compatibility and real-time throughput depend on your OS, Python version, and workload. For a custom model, edit `handle_audio` in handlers.py; return a JSON-serializable dictionary to include its result in the fusion snapshot. Do not block indefinitely in handlers. Use `--no-audio` if troubleshooting other sensors. Mock mode tests the resampling and dispatch using synthetic audio, not actual microphone acquisition or recognition.
-
-## Event detection (v3)
+If pip reports a `grpcio` dependency conflict on 64-bit Raspberry Pi OS, resolve the audio packages from PyPI using binary wheels. This command skips configured package mirrors for this install.
 
 ```sh
-python -m unittest -v test_events
+PIP_CONFIG_FILE=/dev/null python -m pip --isolated install \
+  --index-url https://pypi.org/simple --only-binary=:all: \
+  numpy scipy sounddevice tensorflow tensorflow-hub 'setuptools<82'
+```
+
+TensorFlow Hub downloads [Google's YAMNet SavedModel](https://www.kaggle.com/models/google/yamnet/TensorFlow2/yamnet/1) on first startup and caches it locally. Inference runs locally in the processing worker. The event detector receives all 521 scores. Each microphone reading includes the five highest scores, active events and transitions. Audio-only mode prints every processed reading. The full runner includes the most recent microphone reading in its 1 Hz sensor snapshot. Use `handle_audio` in `handlers.py` for further processing and return a JSON-serializable result to include in the snapshot. Pi throughput still needs to be measured on the target hardware.
+
+## Event detection
+
+```sh
+python -m unittest -v test_events test_yamnet
 python main.py --mock-events --audio-only --seconds 12
-python main.py --list-audio
-python main.py --audio-device 2 --yamnet --audio-only
 python main.py --audio-device 2 --yamnet
 ```
 
-`--audio-only` skips hardware initialization for other sensors. `--mock-events` uses scripted scores (not actual model inference) and synthetic audio. `--yamnet` loads the local model; first download requires connectivity. This version uses the full TensorFlow Hub runtime, not LiteRT. Check compatibility with your 64-bit OS and Python version. No model weights bundled.
+`--audio-only` skips the environmental sensors, OLED and camera. `--mock-events` uses scripted scores and synthetic audio. `--mock --audio-only --yamnet` runs the pretrained model on a synthetic tone to check the inference pipeline without a microphone.
 
-Events are emitted as JSON lines to stdout immediately via `handlers.report_event`, independently of the 1 Hz sensor fusion snapshots. Each rule has a start threshold, minimum span between consecutive high-score window ends, release threshold and release time. A transient triggers on the first high score; sustained events need consecutive high-scoring windows spanning the requested interval. For a 2 s rule, six high windows at 0.48 s hop span 2.4 s. Overlapping windows do not count as independent sounds. The state machine reports a single detected transition per episode and rearms after scores stay below the release threshold for 0.96 s. An ended transition uses the same event ID. End records report the elapsed observation span including release delay, not the physical sound duration. Multiple event categories can be active concurrently, including overlapping labels for the same real sound. A siren is grouped with subtype candidates to prevent parent/child duplicate reports. Subtype callbacks run on detection only when a subtype score reaches the siren threshold; this is not a confirmed vehicle identity.
+Events are emitted as JSON lines to stdout immediately via `handlers.report_event`, independently of the 1 Hz sensor fusion snapshots. Each rule has a start threshold, minimum span between consecutive high-score window ends, release threshold and release time. A transient triggers on the first high score; sustained events need consecutive high-scoring windows spanning the requested interval. For a 2 s rule, six high windows at 0.48 s hop span 2.4 s. Overlapping windows do not count as independent sounds. The state machine reports a single detected transition per episode and rearms after scores stay below the release threshold for 0.96 s. An ended transition uses the same event ID. End records report the elapsed observation span including release delay, not the physical sound duration. Multiple event categories can be active concurrently, including overlapping labels for the same real sound. A siren is grouped with subtype candidates to prevent parent/child duplicate reports. A siren report includes a possible subtype when a subtype score reaches the siren threshold.
 
 Capture sequence numbers and monotonic timestamps reset persistence on dropped windows, device reconnect or overflow. If the queue stays empty without processed audio for >2 s, active events are closed with `audio_unavailable`. A blocking inference/handler may delay that check; keep handlers fast. The bounded queue may drop old windows if processing is too slow. Inference is local; raw audio is not saved or sent by default. A JSON report is an unverified acoustic classification, not proof of a real emergency. Use human review and corroboration; no automatic emergency dispatch. Start with labeled recordings at safe playback volumes and include everyday negative examples, TV audio, fireworks and doors. Tune thresholds, persistence, and release using representative recordings. A crash sound is not a verified car accident. Yelling alone is not proof of distress. The detector cannot determine whether sound comes from a recording or a real event.
 
