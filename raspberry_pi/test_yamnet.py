@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from event_config import RULES
+from event_config import WATCHED_LABELS
 from yamnet_model import CLASS_COUNT, Yamnet
 
 
@@ -18,7 +18,7 @@ class YamnetTests(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         class_map = Path(directory.name) / 'class_map.csv'
-        required_labels = sorted({label for rule in RULES.values() for label in rule.labels})
+        required_labels = sorted(WATCHED_LABELS)
         self.labels = required_labels + [f'Label {i}' for i in range(len(required_labels), CLASS_COUNT)]
         with class_map.open('w', newline='', encoding='utf-8') as file:
             writer = csv.writer(file)

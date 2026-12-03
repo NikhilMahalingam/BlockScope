@@ -116,11 +116,22 @@ TensorFlow Hub downloads [Google's YAMNet SavedModel](https://www.kaggle.com/mod
 
 ```sh
 python -m unittest -v test_events test_yamnet
-python main.py --mock-events --audio-only --seconds 12
-python -u main.py --yamnet --audio-device 1 | grep --line-buffered '"type": "acoustic_event"'
+python main.py --mock-events --audio-only --seconds 15
+python -u main.py --audio-only --yamnet --audio-device 1 | grep --line-buffered '"type": "acoustic_event".*"phase": "detected"'
 ```
 
 `--audio-only` skips the environmental sensors, OLED and camera. `--mock-events` uses scripted scores and synthetic audio. `--mock --audio-only --yamnet` runs the pretrained model on a synthetic tone to check the inference pipeline without a microphone.
+
+The second command prints one line when each event starts. Try a recording of a siren, a car horn or thunder at normal listening volume. To inspect the model's predictions when a sound is missed, remove the pipe and look for `audio_reading` records.
+
+| Sound group | Event names |
+| --- | --- |
+| Voices and breathing | `yelling`, `screaming`, `crying`, `gasping_or_wheezing`, `coughing` |
+| Alarms and traffic | `siren`, `fire_alarm`, `car_alarm`, `vehicle_horn`, `skidding` |
+| Weather and fire | `thunder`, `fire` |
+| Impacts and bursts | `crash`, `glass_breaking`, `fireworks`, `gunshot`, `explosion` |
+
+Baby cries, sobbing and wailing share one crying event. Coughing requires sustained evidence. Car, truck and train horns share one horn event. Glass breaking can be recognized from shattering or from glass and breaking scored together in the same window. Thunder requires three seconds of low scores before the episode closes. Treat all categories as sound descriptions. A fire sound or a cough alone cannot establish an emergency.
 
 Each episode emits a JSON `acoustic_event` with `phase: detected`, then an `ended` record with the same `event_id`. Use `phase: detected` to trigger an alert. Edit `RULES` in `event_config.py` to choose which sounds produce events. A transient can trigger on the first window that reaches its threshold. A sustained sound needs consecutive high-scoring windows spanning its configured persistence. The default release requires scores to stay below their release thresholds for 0.96 s.
 

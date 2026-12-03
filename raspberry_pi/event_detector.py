@@ -61,11 +61,17 @@ class EventDetector:
         evidence = {}
         for name, rule in self.rules.items():
             evidence[name] = {}
-            for label in rule.labels:
+            for label in rule.all_labels:
                 score = float(scores.get(label, math.nan))
                 if not 0 <= score <= 1:
                     raise ValueError(f'Missing/invalid model score: {label}')
                 evidence[name][label] = score
+            if rule.joint_labels:
+                # Only the weakest member of the pair counts toward the rule.
+                # Keep its actual YAMNet label and score in the event report.
+                pair = {label: evidence[name].pop(label) for label in rule.joint_labels}
+                weakest = min(pair, key=pair.get)
+                evidence[name][weakest] = pair[weakest]
         rule_scores = {name: max(values.values()) for name, values in evidence.items()}
 
         out = []
