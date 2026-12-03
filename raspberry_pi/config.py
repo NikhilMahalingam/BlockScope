@@ -9,6 +9,7 @@ MQ_CHANNEL = 1
 MQ_R_TOP = 10_000.0
 MQ_R_BOTTOM = 15_000.0
 GAS_PERIOD = 1.0
+BASELINE_SAMPLES = 30
 BME_PERIOD = 2.0
 AUDIO_DEVICE = 1  # default input; override with --audio-device
 AUDIO_MODEL_RATE = 16000

@@ -65,6 +65,18 @@ python main.py --seconds 10      # finite test
 
 Ctrl+C stops acquisition. Missing ADC or BME at startup is a fatal wiring/configuration error. Runtime sensor read errors appear as `read_error` in the environmental snapshot. Use `--period` to set the environmental sampling interval and `--baseline-samples` to set the number of valid startup readings used for each sensor's median baseline. Gas readings report raw ADC counts, voltage, and baseline-relative response when ready. The OLED is optional and camera capture retries failures. Camera shutdown is best effort if its OS driver blocks. The camera handler receives frames in memory.
 
+## Record an air baseline
+
+Run this on the Pi in its Python environment after the gas sensors have stabilized. Record in representative background air, before introducing a test scent.
+
+```sh
+python record_air_baseline.py --seconds 300
+```
+
+The script samples the NH3-sensitive sensor, MQ-135, and BME688 once per second by default. It writes one JSON line per snapshot to a new file under `~/blockscope-recordings/` and prints the path. Use `--output` to choose a new file or Ctrl+C to end the session early. Each row keeps the sensor readings, timestamps, and status fields and adds the `normal` label, a session ID, and `all_sensors_ready`. The latter becomes true when all three sensors have valid readings and their startup baselines are ready. Keep this session together when splitting future training data. `--mock` produces explicitly synthetic rows for testing.
+
+The recorder uses the air sensors only, so it can run while the audio-only runner loads YAMNet. Stop any full runner that is already polling the air sensors before starting the recorder.
+
 ## Code layout
 
 - `config.py`: addresses, channels, divider and target rates.

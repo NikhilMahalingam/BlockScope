@@ -157,7 +157,7 @@ def start_audio(args, stop, failed, publish):
     return workers
 
 
-def acquisition(stop, args, get_audio):
+def acquisition(stop, args, get_audio, *, record_snapshot=None):
     baselines = {name: Baseline(args.baseline_samples) for name in ('nh3', 'mq135', 'bme688')}
     # An unbuffered MQ-135 output sees the divider in parallel with its load.
     mq_load = MQ135_RL
@@ -228,7 +228,10 @@ def acquisition(stop, args, get_audio):
                 audio = get_audio()
                 if audio is not None:
                     snapshot['microphone'] = audio
-                safe_call('sensor fusion handler', h.handle_sensor_fusion, snapshot)
+                if record_snapshot is None:
+                    safe_call('sensor fusion handler', h.handle_sensor_fusion, snapshot)
+                else:
+                    record_snapshot(snapshot)
 
             now = time.monotonic()
             wake_at = next_sample
@@ -258,7 +261,7 @@ def main():
     parser.add_argument('--no-oled', action='store_true')
     parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
-    parser.add_argument('--baseline-samples', type=int, default=30)
+    parser.add_argument('--baseline-samples', type=int, default=c.BASELINE_SAMPLES)
     parser.add_argument('--cloud', action='store_true', help='Queue environmental data to server_client')
     audio_mode = parser.add_mutually_exclusive_group()
     audio_mode.add_argument('--audio-only', action='store_true', help='Skip I2C sensors, OLED and camera')
