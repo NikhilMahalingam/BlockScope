@@ -3,6 +3,9 @@ import argparse
 import logging
 import math
 import queue
+import re
+from socket import gethostname
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -88,7 +91,7 @@ def camera_worker(stop):
         stop.wait(2)
 
 
-def start_audio(args, stop, failed, publish):
+def start_audio(args, stop, failed, publish, *, alert_sink=None):
     from audio_driver import capture_worker, inference_worker
 
     pending = queue.Queue(maxsize=c.AUDIO_QUEUE_SIZE)
@@ -114,7 +117,7 @@ def start_audio(args, stop, failed, publish):
             detector = EventDetector(hop_s=c.AUDIO_HOP_SECONDS,
                                      model='mock_yamnet' if args.mock_events else 'yamnet')
         ready.set()
-        report = partial(h.report_event, synthetic=mock_audio)
+        report = partial(h.report_event, synthetic=mock_audio, alert_sink=alert_sink)
         inference_worker(stop, pending, publish, h.handle_audio, classifier, detector, report)
 
     def guarded(target):
@@ -136,7 +139,7 @@ def start_audio(args, stop, failed, publish):
     return workers
 
 
-def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None):
+def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None, alert_sink=None):
     calibration = AirCalibration(args.baseline_samples, args.baseline_half_life, args.period)
     scent_trigger = ScentTrigger(scent_model) if scent_model is not None else None
     # An unbuffered MQ-135 output sees the divider in parallel with its load.
@@ -226,7 +229,10 @@ def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None
                     if (scent is not None and scent['label'] in c.CONCERNING_SCENTS
                             and scent['label'] not in ('normal', 'unknown')):
                         h.report_alert('scent', scent['label'], scent['event_id'], snapshot['timestamp'],
-                                       synthetic=args.mock)
+                                       synthetic=args.mock, alert_sink=alert_sink,
+                                       evidence=dict(model='nearest_centroid', distance=scent['distance'],
+                                                     window_samples=scent['window_samples'],
+                                                     trigger_sensor=scent['trigger_sensor']))
                 else:
                     record_snapshot(snapshot)
 
@@ -260,6 +266,8 @@ def main():
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
     add_calibration_args(parser)
     parser.add_argument('--cloud', action='store_true', help='Queue environmental data to server_client')
+    parser.add_argument('--firestore-project', help='Store alerts in this Firestore project')
+    parser.add_argument('--device-id', default=gethostname(), help='Device identifier stored with Firestore alerts')
     parser.add_argument('--scent-model', type=Path, help='Local scent model JSON from train_scent.py')
     audio_mode = parser.add_mutually_exclusive_group()
     audio_mode.add_argument('--audio-only', action='store_true', help='Skip I2C sensors, OLED and camera')
@@ -279,6 +287,10 @@ def main():
         parser.error('--no-audio cannot be combined with a device or classifier')
     if args.audio_only and args.scent_model is not None:
         parser.error('--scent-model requires environmental sampling')
+    if args.firestore_project is not None and not re.fullmatch(r'[a-z][a-z0-9-]*', args.firestore_project):
+        parser.error('--firestore-project must be a Google Cloud project ID')
+    if not args.device_id.strip():
+        parser.error('--device-id cannot be blank')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.list_audio:
         import sounddevice as sd
@@ -292,6 +304,17 @@ def main():
             parser.error(f'Could not load scent model: {exc}')
         if args.period != scent_model.period_s:
             parser.error(f'Use --period {scent_model.period_s:g} to match the scent model recordings')
+
+    firestore_alerts = alert_sink = None
+    if args.firestore_project is not None:
+        try:
+            from firestore_alerts import FirestoreAlerts
+            firestore_alerts = FirestoreAlerts(args.firestore_project, args.device_id)
+            alert_sink = firestore_alerts.enqueue
+        except ImportError as exc:
+            parser.error(f'Install google-cloud-firestore to enable Firestore: {exc}')
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
+            parser.error(f'Could not initialize the Firestore queue: {exc}')
 
     stop, audio_stop, audio_failed = threading.Event(), threading.Event(), threading.Event()
     workers = []
@@ -318,7 +341,7 @@ def main():
     try:
         if not args.no_audio:
             try:
-                workers.extend(start_audio(args, audio_stop, audio_failed, publish_audio))
+                workers.extend(start_audio(args, audio_stop, audio_failed, publish_audio, alert_sink=alert_sink))
             except Exception:
                 log.exception('Audio startup failed')
                 audio_failed.set()
@@ -333,7 +356,7 @@ def main():
         if args.audio_only:
             audio_stop.wait()
         else:
-            acquisition(stop, args, get_audio, scent_model=scent_model)
+            acquisition(stop, args, get_audio, scent_model=scent_model, alert_sink=alert_sink)
     except KeyboardInterrupt:
         log.info('Stopping')
     finally:
@@ -344,6 +367,8 @@ def main():
             worker.join(timeout=3)
             if worker.is_alive():
                 log.warning('%s did not stop within 3 seconds', worker.name)
+        if firestore_alerts is not None:
+            firestore_alerts.close()
     return int(args.audio_only and audio_failed.is_set())
 
 

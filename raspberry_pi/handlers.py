@@ -29,16 +29,24 @@ def handle_audio(waveform, sample_rate, timestamp):
     return {}
 
 
-def report_alert(source, label, event_id, timestamp, *, synthetic):
-    emit(dict(type='alert', source=source, label=label, event_id=event_id,
-              timestamp=timestamp, status='unverified', synthetic=synthetic))
+def report_alert(source, label, event_id, timestamp, *, synthetic, alert_sink=None, evidence=None):
+    alert = dict(type='alert', source=source, label=label, event_id=event_id,
+                 timestamp=timestamp, status='unverified', synthetic=synthetic)
+    emit(alert)
+    if alert_sink is not None:
+        try:
+            alert_sink(alert, evidence or {})
+        except Exception as exc:
+            handle_error(f'queue Firestore alert {event_id}', exc)
 
 
-def report_event(event, *, synthetic=False):
+def report_event(event, *, synthetic=False, alert_sink=None):
     emit(dict(type='acoustic_event', **event))
     if event['phase'] == 'detected':
+        evidence_fields = ('model', 'model_label', 'model_score', 'possible_subtype')
+        evidence = {field: event[field] for field in evidence_fields if event.get(field) is not None}
         report_alert('acoustic', event['event'], event['event_id'], event['timestamp'],
-                     synthetic=synthetic)
+                     synthetic=synthetic, alert_sink=alert_sink, evidence=evidence)
 
 
 def handle_camera(frame, timestamp):

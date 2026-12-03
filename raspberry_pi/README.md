@@ -122,13 +122,47 @@ The model uses median gas responses on a log scale and median temperature, humid
 
 ### Local alerts
 
-An episode produces one JSON `alert` when its scent prediction matches a label in `CONCERNING_SCENTS` in `config.py`. The initial list is `smoke`, `burning`, `fuel` and `ammonia`. Use the same spelling in the allowlist and training labels. Each detected acoustic episode also produces one alert with the same event ID as its `acoustic_event`. Both alert types go to stdout and include the source, label, timestamp, event ID, and whether the input was synthetic.
+An episode produces one JSON `alert` when its scent prediction matches a label in `CONCERNING_SCENTS` in `config.py`. The list includes `smoke`, `fuel`, `ammonia` and `trash`. Use `smoke` as the training label for smoke or burning odors. Each detected acoustic episode also produces one alert with the same event ID as its `acoustic_event`. Both alert types go to stdout and include the source, label, timestamp, event ID, and whether the input was synthetic.
 
 To view both types after training a scent model, run:
 
 ```sh
 python -u "$HOME/BlockScope/raspberry_pi/main.py" --no-camera --yamnet --audio-device 1 --scent-model "$HOME/scent-model.json" | grep --line-buffered '"type": "alert"'
 ```
+
+## Store alerts in Firestore
+
+The `block-scope` Google Cloud project uses the default Firestore Standard database in Native mode in `nam5`. The Pi creates one document in `events/{event_id}` for each real alert. The first successful write creates the collection. Both sound and scent events use the same schema.
+
+| Field | Value |
+| --- | --- |
+| `event_id`, `device_id` | Episode ID and stable Pi identifier |
+| `source`, `label` | `acoustic` or `scent`, plus the detected label |
+| `detected_at`, `stored_at` | Firestore timestamps from the Pi and the database server |
+| `status` | Initially `unverified` |
+| `evidence` | Sound model label and score, or scent distance, window size, and trigger sensor |
+| `schema_version`, `synthetic` | Format version and whether the alert came from a mock run |
+
+Use `detected_at` to sort an event list. `stored_at` can be later when the Pi reconnects. The uploader stores pending alerts in SQLite under `~/.local/state/blockscope/` and retries in a background thread, including after restart. Using the alert ID as the document ID makes a repeated upload safe. Raw audio, sensor snapshots and mock alerts stay out of the cloud collection.
+
+After syncing this code, activate the Pi's Python environment and install the Firestore client. For a development run, use Application Default Credentials from the Google Cloud CLI on the Pi. Sign in with an account that has Firestore write access in `block-scope`. [Google Cloud ADC sign-in](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login)
+
+```sh
+python -m pip install google-cloud-firestore
+gcloud auth application-default login --no-launch-browser --project=block-scope
+```
+
+For unattended deployment, configure a dedicated device identity with the Firestore document-create permission. The server client uses IAM. If using a service account JSON file, keep it outside the repository and point `GOOGLE_APPLICATION_CREDENTIALS` at the protected file. [Firestore IAM permissions](https://docs.cloud.google.com/firestore/native/docs/security/iam)
+
+Start with sound only:
+
+```sh
+python -u "$HOME/BlockScope/raspberry_pi/main.py" --audio-only --yamnet --audio-device 1 --firestore-project block-scope --device-id pi_001
+```
+
+For both sources, replace `--audio-only` with `--no-camera --scent-model "$HOME/scent-model.json"`. Check the `events` collection in the Cloud Console after the first alert.
+
+To test synthetic uploads, point `FIRESTORE_EMULATOR_HOST` at a running Firestore emulator, use its project ID in `--firestore-project`, and run with `--audio-only --mock-events --seconds 10`. Emulator uploads use a separate local queue. [Connect to the Firestore Emulator](https://firebase.google.com/docs/emulator-suite/connect_firestore)
 
 ## Code layout
 
