@@ -9,6 +9,9 @@ class Rule:
     release_s: float = 0.96
     release_threshold: float = 0.35
 
+# YAMNet can assign both labels to the same impulsive sound.
+IMPULSE_EVENTS = ('gunshot', 'explosion')
+
 RULES = {
     'gunshot': Rule(('Gunshot, gunfire',), .80),
     'explosion': Rule(('Explosion',), .80),

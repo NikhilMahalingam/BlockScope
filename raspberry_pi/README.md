@@ -63,7 +63,7 @@ python main.py --no-oled         # no display
 python main.py --seconds 10      # finite test
 ```
 
-Ctrl+C stops acquisition. Missing ADC or BME at startup is a fatal wiring/configuration error. Runtime sensor read errors are reported, and the failed reading is removed from the latest snapshot until a successful read. OLED is optional; camera retries failures. Camera capture can block inside its OS driver; shutdown is best effort for that thread. No camera frames are saved or sent by default.
+Ctrl+C stops acquisition. Missing ADC or BME at startup is a fatal wiring/configuration error. Runtime sensor read errors appear as `read_error` in the environmental snapshot. Use `--period` to set the environmental sampling interval and `--baseline-samples` to set the number of valid startup readings used for each sensor's median baseline. Gas readings report raw ADC counts, voltage, and baseline-relative response when ready. The OLED is optional and camera capture retries failures. Camera shutdown is best effort if its OS driver blocks. The camera handler receives frames in memory.
 
 ## Code layout
 
@@ -98,21 +98,23 @@ PIP_CONFIG_FILE=/dev/null python -m pip --isolated install \
   numpy scipy sounddevice tensorflow tensorflow-hub 'setuptools<82'
 ```
 
-TensorFlow Hub downloads [Google's YAMNet SavedModel](https://www.kaggle.com/models/google/yamnet/TensorFlow2/yamnet/1) on first startup and caches it locally. Inference runs locally in the processing worker. The event detector receives all 521 scores. Each microphone reading includes the five highest scores, active events and transitions. Audio-only mode prints every processed reading. The full runner includes the most recent microphone reading in its 1 Hz sensor snapshot. Use `handle_audio` in `handlers.py` for further processing and return a JSON-serializable result to include in the snapshot. Pi throughput still needs to be measured on the target hardware.
+TensorFlow Hub downloads [Google's YAMNet SavedModel](https://www.kaggle.com/models/google/yamnet/TensorFlow2/yamnet/1) on first startup and caches it locally. Inference runs locally in the processing worker. The event detector receives all 521 scores. Every processed window emits an `audio_reading` with the five highest scores and any active events. The full runner also includes the most recent microphone reading in the periodic `environmental_snapshot`. Use `handle_audio` in `handlers.py` for additional processing and return a JSON-serializable result to include in the microphone reading.
 
 ## Event detection
 
 ```sh
 python -m unittest -v test_events test_yamnet
 python main.py --mock-events --audio-only --seconds 12
-python main.py --audio-device 2 --yamnet
+python -u main.py --yamnet --audio-device 1 | grep --line-buffered '"type": "acoustic_event"'
 ```
 
 `--audio-only` skips the environmental sensors, OLED and camera. `--mock-events` uses scripted scores and synthetic audio. `--mock --audio-only --yamnet` runs the pretrained model on a synthetic tone to check the inference pipeline without a microphone.
 
-Events are emitted as JSON lines to stdout immediately via `handlers.report_event`, independently of the 1 Hz sensor fusion snapshots. Each rule has a start threshold, minimum span between consecutive high-score window ends, release threshold and release time. A transient triggers on the first high score; sustained events need consecutive high-scoring windows spanning the requested interval. For a 2 s rule, six high windows at 0.48 s hop span 2.4 s. Overlapping windows do not count as independent sounds. The state machine reports a single detected transition per episode and rearms after scores stay below the release threshold for 0.96 s. An ended transition uses the same event ID. End records report the elapsed observation span including release delay, not the physical sound duration. Multiple event categories can be active concurrently, including overlapping labels for the same real sound. A siren is grouped with subtype candidates to prevent parent/child duplicate reports. A siren report includes a possible subtype when a subtype score reaches the siren threshold.
+Each episode emits a JSON `acoustic_event` with `phase: detected`, then an `ended` record with the same `event_id`. Use `phase: detected` to trigger an alert. Edit `RULES` in `event_config.py` to choose which sounds produce events. A transient can trigger on the first window that reaches its threshold. A sustained sound needs consecutive high-scoring windows spanning its configured persistence. The default release requires scores to stay below their release thresholds for 0.96 s.
 
-Capture sequence numbers and monotonic timestamps reset persistence on dropped windows, device reconnect or overflow. If the queue stays empty without processed audio for >2 s, active events are closed with `audio_unavailable`. A blocking inference/handler may delay that check; keep handlers fast. The bounded queue may drop old windows if processing is too slow. Inference is local; raw audio is not saved or sent by default. A JSON report is an unverified acoustic classification, not proof of a real emergency. Use human review and corroboration; no automatic emergency dispatch. Start with labeled recordings at safe playback volumes and include everyday negative examples, TV audio, fireworks and doors. Tune thresholds, persistence, and release using representative recordings. A crash sound is not a verified car accident. Yelling alone is not proof of distress. The detector cannot determine whether sound comes from a recording or a real event.
+When gunfire and explosion both reach their start thresholds, the higher score selects the event label. That event stays open until both scores have cleared, so later windows cannot open a second event for the same burst. `Cap gun` alone does not trigger a gunfire event. Other categories can be active concurrently. Siren variants share an event and a report can include the highest-scoring eligible subtype.
+
+Dropped windows reset pending detections. Active events keep their IDs when the next processed window still overlaps the previous one. A larger discontinuity or more than 2 s without audio can end an active event early. Inference runs locally and event records are marked `unverified`. The microphone can pick up sounds from recordings as well as sounds in the environment. Use labeled recordings and everyday background examples to tune the thresholds. Event reports are intended for human review.
 
 ## Measurement caveats
 

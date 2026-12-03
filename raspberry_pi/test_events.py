@@ -26,6 +26,32 @@ class EventTests(unittest.TestCase):
         self.assertEqual(end['event_id'], first['event_id'])
         self.assertEqual(end['phase'], 'ended')
         self.assertNotEqual(self.step(hi)[0]['event_id'], first['event_id'])
+    def test_playback_scores_create_one_impulse_episode(self):
+        windows = [
+            {'Cap gun': .5834, 'Gunshot, gunfire': .4172, 'Explosion': .2886},
+            {'Cap gun': .9456, 'Gunshot, gunfire': .9022, 'Explosion': .8022},
+            {'Gunshot, gunfire': .7546, 'Explosion': .7027},
+            {'Gunshot, gunfire': .4808, 'Explosion': .5372},
+            {'Gunshot, gunfire': .05, 'Explosion': .92},
+        ]
+        transitions = [event for scores in windows for event in self.step(scores)]
+        self.assertEqual([(event['event'], event['phase']) for event in transitions],
+                         [('gunshot', 'detected')])
+        self.assert_ends_after_quiet(transitions[0])
+        next_burst = self.step({'Explosion': .9})
+        self.assertEqual(next_burst[0]['event'], 'explosion')
+        self.assertNotEqual(next_burst[0]['event_id'], transitions[0]['event_id'])
+    def assert_ends_after_quiet(self, detected):
+        self.assertEqual(self.step(), [])
+        self.assertEqual(self.step(), [])
+        ended = self.step()
+        self.assertEqual([(event['event_id'], event['phase']) for event in ended],
+                         [(detected['event_id'], 'ended')])
+        self.assertEqual(self.d.active(), [])
+    def test_dropped_hop_with_overlapping_audio_keeps_event_id(self):
+        first = self.step({'Gunshot, gunfire': .91})[0]
+        self.assertEqual(self.step({'Gunshot, gunfire': .92, 'Explosion': .93}, skip=1), [])
+        self.assert_ends_after_quiet(first)
     def test_siren_persistence_subtype(self):
         hi = {'Siren':.9,'Police car (siren)':.8}
         for _ in range(5):

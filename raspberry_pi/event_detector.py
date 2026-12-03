@@ -2,7 +2,8 @@
 from dataclasses import dataclass, field
 from uuid import uuid4
 import math
-from event_config import RULES
+import config as c
+from event_config import IMPULSE_EVENTS, RULES
 
 @dataclass
 class State:
@@ -13,10 +14,12 @@ class State:
     event_id: str | None = None
 
 class EventDetector:
-    def __init__(self, rules=RULES, hop_s=.48, model='yamnet'):
+    def __init__(self, rules=RULES, hop_s=c.AUDIO_HOP_SECONDS, model='yamnet', window_s=c.AUDIO_WINDOW_SECONDS):
         self.rules = rules
         self.states = {name: State() for name in rules}
+        self.impulse_events = tuple(name for name in IMPULSE_EVENTS if name in rules)
         self.hop_s = hop_s
+        self.window_s = window_s
         self.model = model
         self.last_t = None
         self.last_seq = None
@@ -55,32 +58,59 @@ class EventDetector:
         """scores maps exact model label to score; t is monotonic capture end.
         Returns transitions only. A sequence discontinuity invalidates persistence.
         """
-        for rule in self.rules.values():
+        evidence = {}
+        for name, rule in self.rules.items():
+            evidence[name] = {}
             for label in rule.labels:
-                if label not in scores or not math.isfinite(float(scores[label])) or not 0 <= float(scores[label]) <= 1:
+                score = float(scores.get(label, math.nan))
+                if not 0 <= score <= 1:
                     raise ValueError(f'Missing/invalid model score: {label}')
+                evidence[name][label] = score
+        rule_scores = {name: max(values.values()) for name, values in evidence.items()}
+
         out = []
-        gap = self.last_t is not None and (seq != self.last_seq+1 or t <= self.last_t or t-self.last_t > self.hop_s*1.7)
-        if gap:
-            out.extend(self.expire('capture_or_inference_gap'))
+        if self.last_t is not None:
+            elapsed = t - self.last_t
+            if seq != self.last_seq + 1 or not 0 < elapsed <= self.hop_s * 1.7:
+                if seq > self.last_seq and 0 < elapsed < self.window_s:
+                    # The same sound can span both windows even if inference missed a hop.
+                    for name, state in self.states.items():
+                        if state.event_id is None:
+                            self.states[name] = State()
+                        else:
+                            state.low_since = None
+                else:
+                    out.extend(self.expire('capture_or_inference_gap'))
         self.last_t, self.last_seq, self.last_stamp = t, seq, stamp
-        for name,rule in self.rules.items():
+
+        impulse = next((name for name in self.impulse_events if self.states[name].event_id), None)
+        if impulse is None:
+            impulse = max((name for name in self.impulse_events
+                           if rule_scores[name] >= self.rules[name].threshold),
+                          key=rule_scores.__getitem__, default=None)
+        impulse_cleared = all(rule_scores[name] < self.rules[name].release_threshold
+                              for name in self.impulse_events)
+
+        for name, rule in self.rules.items():
+            if name in self.impulse_events and name != impulse:
+                self.states[name] = State()
+                continue
             s = self.states[name]
-            evidence = {label:float(scores[label]) for label in rule.labels}
-            score = max(evidence.values())
+            score = rule_scores[name]
             if s.event_id is None:
                 if score < rule.threshold:
                     self.states[name] = State()
                     continue
                 if s.since is None:
                     s.since, s.first_stamp = t, stamp
-                for k,v in evidence.items():
+                for k,v in evidence[name].items():
                     s.peaks[k] = max(s.peaks.get(k,0.),v)
                 if t-s.since+1e-8 >= rule.persistence_s:
                     s.event_id = str(uuid4())
                     out.append(self._report(name,s,'detected',t,stamp))
             else:
-                if score < rule.release_threshold:
+                cleared = impulse_cleared if name == impulse else score < rule.release_threshold
+                if cleared:
                     if s.low_since is None:
                         s.low_since = t
                     if t-s.low_since+1e-8 >= rule.release_s:
@@ -88,6 +118,6 @@ class EventDetector:
                         self.states[name] = State()
                 else:
                     s.low_since = None
-                    for k,v in evidence.items():
+                    for k,v in evidence[name].items():
                         s.peaks[k] = max(s.peaks.get(k,0.),v)
         return out

@@ -1,13 +1,24 @@
-"""Continuous sensor acquisition on Raspberry Pi 5. Ctrl+C stops cleanly."""
+"""Raspberry Pi environmental telemetry and independent USB audio detection."""
 import argparse
 import logging
+import math
 import queue
+import statistics
 import threading
 import time
 from datetime import datetime, timezone
+
 import config as c
 import handlers as h
-from drivers import AnalogSensors, EnvironmentalSensor, Display
+from drivers import Display, EnvironmentalSensor
+
+# Confirm against your actual wiring.
+NH3_VCC = 3.3
+NH3_RL = 4700.0
+MQ135_VCC = 5.0
+MQ135_RL = None  # Actual module load resistor (ohms), if known.
+MQ_DIVIDER = c.MQ_R_BOTTOM / (c.MQ_R_TOP + c.MQ_R_BOTTOM)
+log = logging.getLogger('aiot')
 
 
 def timestamp():
@@ -21,21 +32,59 @@ def safe_call(name, fn, *args):
         h.handle_error(name, exc)
 
 
-class MockAnalog:
-    def read_nh3(self):
-        return {'voltage_v': 1.1}
-    def read_mq135(self):
-        return {'adc_voltage_v': 1.2, 'estimated_module_voltage_v': 2.0}
+def finite(value):
+    value = float(value)
+    return value if math.isfinite(value) else None
 
 
-class MockBME:
-    def read(self):
-        return {'temperature_c': 23.0, 'humidity_pct': 42.0,
-                'pressure_hpa': 1013.0, 'gas_resistance_ohm': 45000.0}
+class Baseline:
+    def __init__(self, samples):
+        self.samples = []
+        self.target = samples
+        self.reference = None
+
+    def response(self, value):
+        if value is None or not math.isfinite(value) or value <= 0:
+            return None, None, 'invalid_reading'
+        if self.reference is None:
+            self.samples.append(value)
+            if len(self.samples) < self.target:
+                return None, None, 'collecting_baseline'
+            self.reference = statistics.median(self.samples)
+        ratio = self.reference / value
+        return ratio, 100 * (1 - value / self.reference), 'ready'
+
+
+def gas_reading(raw, adc_v, supply, divider, load, baseline):
+    sensor_v = adc_v / divider
+    # Valid for the standard unbuffered resistive sensor/load topology.
+    valid = 0 < adc_v <= 3.3 and 0 < sensor_v < supply
+    k = supply / sensor_v - 1 if valid else None
+    response, change, status = baseline.response(k)
+    return dict(timestamp=timestamp(), raw_adc=raw, adc_voltage_v=adc_v,
+                voltage_v=sensor_v, supply_voltage_v=supply,
+                rs_over_rl=k, estimated_rs_ohm=k * load if k is not None and load is not None else None,
+                baseline_rs_over_rl=baseline.reference,
+                gas_response=response, resistance_decrease_pct=change,
+                status=status)
+
+
+def bme_reading(values, baseline):
+    r = finite(values['gas_resistance_ohm'])
+    response, change, status = baseline.response(r)
+    return dict(timestamp=timestamp(),
+                temperature_c=finite(values['temperature_c']),
+                humidity_pct=finite(values['humidity_pct']),
+                pressure_hpa=finite(values['pressure_hpa']),
+                gas_resistance_ohm=r,
+                baseline_gas_resistance_ohm=baseline.reference,
+                gas_response=response, resistance_decrease_pct=change,
+                status=status)
 
 
 def camera_worker(stop):
     import cv2
+
     while not stop.is_set():
         cap = None
         try:
@@ -44,7 +93,6 @@ def camera_worker(stop):
                 raise RuntimeError('Cannot open UVC camera')
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, c.CAMERA_WIDTH)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, c.CAMERA_HEIGHT)
-            cap.set(cv2.CAP_PROP_FPS, c.CAMERA_FPS)
             next_frame = 0.0
             while not stop.is_set():
                 ok, frame = cap.read()
@@ -62,71 +110,156 @@ def camera_worker(stop):
         stop.wait(2)
 
 
-def acquisition(stop, mock=False, no_oled=False, get_audio=None):
-    i2c = None
-    if not mock:
-        import board
-        i2c = board.I2C()
-    analog = MockAnalog() if mock else AnalogSensors(i2c)
-    bme = MockBME() if mock else EnvironmentalSensor(i2c)
-    display = None
-    if not mock and not no_oled:
-        try:
-            display = Display(i2c)
-        except Exception as exc:
-            h.handle_error('OLED initialization (continuing without display)', exc)
-    tasks = [
-        ('nh3', c.GAS_PERIOD, analog.read_nh3, h.handle_nh3),
-        ('mq135', c.GAS_PERIOD, analog.read_mq135, h.handle_mq135),
-        ('bme688', c.BME_PERIOD, bme.read, h.handle_bme688),
-    ]
-    due = {name: 0.0 for name, *_ in tasks}
-    latest = {}
-    next_display = 0.0
-    next_fusion = 0.0
-    try:
+def start_audio(args, stop, failed, publish):
+    from audio_driver import capture_worker, inference_worker
+
+    pending = queue.Queue(maxsize=c.AUDIO_QUEUE_SIZE)
+    device = args.audio_device if args.audio_device is not None else c.AUDIO_DEVICE
+    if isinstance(device, str) and device.isdecimal():
+        device = int(device)
+    mock_audio = args.mock or args.mock_events
+    ready = threading.Event()
+
+    def capture():
         while not stop.is_set():
-            for name, period, read, callback in tasks:
-                now = time.monotonic()
-                if now < due[name]:
-                    continue
+            if ready.wait(.2):
+                capture_worker(stop, pending, device, mock_audio)
+                return
+
+    def process():
+        classifier = detector = None
+        if args.yamnet or args.mock_events:
+            from event_detector import EventDetector
+            from yamnet_model import MockYamnet, Yamnet
+
+            classifier = MockYamnet() if args.mock_events else Yamnet()
+            detector = EventDetector(hop_s=c.AUDIO_HOP_SECONDS,
+                                     model='mock_yamnet' if args.mock_events else 'yamnet')
+        ready.set()
+        inference_worker(stop, pending, publish, h.handle_audio, classifier, detector, h.report_event)
+
+    def guarded(target):
+        try:
+            target()
+        except Exception:
+            log.exception('Audio %s failed', target.__name__)
+        finally:
+            if not stop.is_set():
+                failed.set()
+                stop.set()
+
+    workers = [
+        threading.Thread(name='audio-processing', target=guarded, args=(process,), daemon=True),
+        threading.Thread(name='audio-capture', target=guarded, args=(capture,), daemon=True),
+    ]
+    for worker in workers:
+        worker.start()
+    return workers
+
+
+def acquisition(stop, args, get_audio):
+    baselines = {name: Baseline(args.baseline_samples) for name in ('nh3', 'mq135', 'bme688')}
+    # An unbuffered MQ-135 output sees the divider in parallel with its load.
+    mq_load = MQ135_RL
+    if mq_load is not None:
+        mq_load = 1 / (1 / mq_load + 1 / (c.MQ_R_TOP + c.MQ_R_BOTTOM))
+
+    i2c = display = cloud = None
+    try:
+        if args.mock:
+            def read_adc(name):
+                raw = {'nh3': 5480, 'mq135': 4720}[name]
+                return raw, raw * 4.096 / 32768
+
+            def read_bme():
+                return dict(temperature_c=22.0, humidity_pct=26.0,
+                            pressure_hpa=1019.9, gas_resistance_ohm=24772)
+        else:
+            import board
+            from adafruit_ads1x15.ads1115 import ADS1115
+            from adafruit_ads1x15.analog_in import AnalogIn
+
+            i2c = board.I2C()
+            adc = ADS1115(i2c, address=c.ADC_ADDRESS, gain=c.ADC_GAIN, data_rate=c.ADC_DATA_RATE)
+            channels = {'nh3': AnalogIn(adc, c.NH3_CHANNEL), 'mq135': AnalogIn(adc, c.MQ_CHANNEL)}
+
+            def read_adc(name):
+                channel = channels[name]
+                raw = int(channel.value)
+                return raw, float(channel.convert_to_voltage(raw))
+
+            read_bme = EnvironmentalSensor(i2c).read
+            if not args.no_oled:
                 try:
-                    result = {'timestamp': timestamp(), **read()}
-                    latest[name] = result
-                    safe_call(name + ' handler', callback, dict(result))
+                    display = Display(i2c)
                 except Exception as exc:
-                    latest.pop(name, None)  # never silently keep a failed reading
-                    h.handle_error(name, exc)
-                # Skip missed deadlines instead of building a backlog.
-                due[name] = max(now + period, time.monotonic())
+                    h.handle_error('OLED initialization (continuing without display)', exc)
+
+        if args.cloud:
+            try:
+                import server_client as cloud_client
+                cloud = cloud_client
+            except Exception:
+                log.exception('Cloud telemetry startup failed; environmental sampling continues')
+
+        sources = (
+            ('nh3', lambda: gas_reading(*read_adc('nh3'), NH3_VCC, 1.0, NH3_RL, baselines['nh3']), h.handle_nh3),
+            ('mq135', lambda: gas_reading(*read_adc('mq135'), MQ135_VCC, MQ_DIVIDER, mq_load, baselines['mq135']), h.handle_mq135),
+            ('bme688', lambda: bme_reading(read_bme(), baselines['bme688']), h.handle_bme688),
+        )
+        readings = {}
+        next_sample = next_display = time.monotonic()
+        while not stop.is_set():
             now = time.monotonic()
-            display_due = display is not None and now >= next_display
-            fusion_due = now >= next_fusion
-            if display_due or fusion_due:
-                snapshot = latest.copy()
-                audio = get_audio() if get_audio is not None else None
+            if now >= next_sample:
+                next_sample = now + args.period
+                for name, read, handle in sources:
+                    try:
+                        reading = read()
+                    except Exception as exc:
+                        log.exception('%s read failed', name)
+                        readings[name] = dict(timestamp=timestamp(), status='read_error', error=str(exc))
+                        continue
+                    readings[name] = reading
+                    safe_call(f'{name} handler', handle, dict(reading))
+                    if cloud is not None and reading['status'] != 'invalid_reading':
+                        safe_call(f'queue {name} telemetry', getattr(cloud, f'send_{name}'), dict(reading))
+                snapshot = dict(type='environmental_snapshot', timestamp=timestamp(), **readings)
+                audio = get_audio()
                 if audio is not None:
                     snapshot['microphone'] = audio
-                if display_due:
-                    safe_call('OLED update', display.update, snapshot)
+                safe_call('sensor fusion handler', h.handle_sensor_fusion, snapshot)
+
+            now = time.monotonic()
+            wake_at = next_sample
+            if display is not None:
+                if now >= next_display:
+                    visible = readings.copy()
+                    audio = get_audio()
+                    if audio is not None:
+                        visible['microphone'] = audio
+                    safe_call('OLED update', display.update, visible)
                     next_display = now + c.DISPLAY_PERIOD
-                if fusion_due:
-                    safe_call('sensor fusion handler', h.handle_sensor_fusion,
-                              {key: dict(value) for key, value in snapshot.items()})
-                    next_fusion = now + 1.0
-            stop.wait(.005)
+                wake_at = min(wake_at, next_display)
+            stop.wait(max(0, wake_at - time.monotonic()))
     finally:
         if display is not None:
             safe_call('OLED shutdown', display.close)
         if i2c is not None:
             i2c.deinit()
+        if cloud is not None:
+            cloud.client.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mock', action='store_true', help='Synthetic gas, environment and microphone; no camera/OLED')
+    parser.add_argument('--mock', action='store_true', help='Use synthetic sensor readings and audio')
     parser.add_argument('--no-camera', action='store_true')
     parser.add_argument('--no-oled', action='store_true')
+    parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
+    parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
+    parser.add_argument('--baseline-samples', type=int, default=30)
+    parser.add_argument('--cloud', action='store_true', help='Queue environmental data to server_client')
     audio_mode = parser.add_mutually_exclusive_group()
     audio_mode.add_argument('--audio-only', action='store_true', help='Skip I2C sensors, OLED and camera')
     audio_mode.add_argument('--no-audio', action='store_true', help='Skip USB microphone capture')
@@ -135,92 +268,72 @@ def main():
     model_mode = parser.add_mutually_exclusive_group()
     model_mode.add_argument('--yamnet', action='store_true', help='Run pretrained YAMNet locally')
     model_mode.add_argument('--mock-events', action='store_true', help='Use synthetic audio and scripted scores')
-    parser.add_argument('--seconds', type=float, default=0, help='Optional finite run duration for testing')
     args = parser.parse_args()
+    if not math.isfinite(args.period) or args.period <= 0 or args.baseline_samples < 1:
+        parser.error('period and baseline samples must be positive')
+    if not math.isfinite(args.seconds) or args.seconds < 0:
+        parser.error('seconds must be finite and nonnegative')
     if args.no_audio and (args.yamnet or args.mock_events or args.audio_device is not None):
         parser.error('--no-audio cannot be combined with a device or classifier')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if args.list_audio:
+        import sounddevice as sd
+        print(sd.query_devices())
+        return 0
 
-    mock_audio = args.mock or args.mock_events
-    if args.list_audio or (not args.no_audio and not mock_audio):
-        try:
-            import sounddevice as sd
-        except (ImportError, OSError) as exc:
-            parser.exit(1, f'Audio capture requires sounddevice and PortAudio: {exc}\n')
-        if args.list_audio:
-            print(sd.query_devices())
-            return
-
-    stop = threading.Event()
+    stop, audio_stop, audio_failed = threading.Event(), threading.Event(), threading.Event()
     workers = []
     timer = None
     latest_audio = None
 
+    def stop_run():
+        stop.set()
+        audio_stop.set()
+
     def publish_audio(reading, captured_at):
         nonlocal latest_audio
-        if mock_audio:
+        if args.mock or args.mock_events:
             reading['synthetic'] = True
-        if args.audio_only:
-            h.handle_sensor_fusion({'microphone': reading})
-        else:
-            latest_audio = captured_at, reading
+        reading.pop('event_transitions', None)  # Transitions have a dedicated JSON record.
+        latest_audio = captured_at, reading
+        h.emit({'type': 'audio_reading', 'timestamp': str(captured_at), 'microphone': reading})
 
     def get_audio():
         audio = latest_audio
         if audio is not None and time.monotonic() - audio[0] <= c.AUDIO_STALE_SECONDS:
-            return audio[1]
+            return dict(audio[1])
 
     try:
         if not args.no_audio:
-            from audio_driver import capture_worker, inference_worker
-
-            classifier = detector = None
-            if args.yamnet or args.mock_events:
-                from event_detector import EventDetector
-                from yamnet_model import MockYamnet, Yamnet
-
-                try:
-                    classifier = MockYamnet() if args.mock_events else Yamnet()
-                except (OSError, RuntimeError, ValueError) as exc:
-                    parser.exit(1, f'YAMNet initialization failed: {exc}\n')
-                detector = EventDetector(hop_s=c.AUDIO_HOP_SECONDS,
-                                         model='mock_yamnet' if args.mock_events else 'yamnet')
-            device = args.audio_device if args.audio_device is not None else c.AUDIO_DEVICE
-            if isinstance(device, str) and device.isdecimal():
-                device = int(device)
-            pending = queue.Queue(maxsize=c.AUDIO_QUEUE_SIZE)
-            workers.extend([
-                threading.Thread(name='Audio processing', target=inference_worker,
-                                 args=(stop, pending, publish_audio, h.handle_audio,
-                                       classifier, detector, h.report_event), daemon=True),
-                threading.Thread(name='Audio capture', target=capture_worker,
-                                 args=(stop, pending, device, mock_audio), daemon=True),
-            ])
+            try:
+                workers.extend(start_audio(args, audio_stop, audio_failed, publish_audio))
+            except Exception:
+                log.exception('Audio startup failed')
+                audio_failed.set()
+                audio_stop.set()
         if not args.audio_only and not args.mock and not args.no_camera:
-            import cv2  # fail early if missing
-            workers.append(threading.Thread(name='Camera driver', target=camera_worker,
-                                            args=(stop,), daemon=True))
-        for worker in workers:
-            worker.start()
+            camera = threading.Thread(name='camera', target=camera_worker, args=(stop,), daemon=True)
+            camera.start()
+            workers.append(camera)
         if args.seconds > 0:
-            timer = threading.Timer(args.seconds, stop.set)
+            timer = threading.Timer(args.seconds, stop_run)
             timer.start()
         if args.audio_only:
-            stop.wait()
+            audio_stop.wait()
         else:
-            acquisition(stop, args.mock, args.no_oled, get_audio)
+            acquisition(stop, args, get_audio)
     except KeyboardInterrupt:
-        pass
+        log.info('Stopping')
     finally:
-        stop.set()
-        if timer:
+        stop_run()
+        if timer is not None:
             timer.cancel()
         for worker in workers:
-            if worker.ident is not None:
-                worker.join(timeout=3)
-                if worker.is_alive():
-                    logging.warning('%s did not stop within 3 seconds', worker.name)
+            worker.join(timeout=3)
+            if worker.is_alive():
+                log.warning('%s did not stop within 3 seconds', worker.name)
+    return int(args.audio_only and audio_failed.is_set())
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

@@ -1,4 +1,12 @@
 import json
+import threading
+
+_print_lock = threading.Lock()
+
+
+def emit(record):
+    with _print_lock:
+        print(json.dumps(record, allow_nan=False), flush=True)
 
 
 def handle_nh3(reading):
@@ -18,11 +26,11 @@ def handle_bme688(reading):
 
 def handle_audio(waveform, sample_rate, timestamp):
     # Optional processing after the classifier and event detector.
-    pass
+    return {}
 
 
 def report_event(event):
-    print(json.dumps(event), flush=True)
+    emit(dict(type='acoustic_event', **event))
 
 
 def handle_camera(frame, timestamp):
@@ -32,7 +40,7 @@ def handle_camera(frame, timestamp):
 
 def handle_sensor_fusion(snapshot):
     # TODO: multimodal AI classification
-    print(json.dumps(snapshot), flush=True)
+    emit(snapshot)
 
 
 def handle_error(source, error):
