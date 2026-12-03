@@ -65,6 +65,30 @@ python main.py --seconds 10      # finite test
 
 Ctrl+C stops acquisition. Missing ADC or BME at startup is a fatal wiring/configuration error. Runtime sensor read errors appear as `read_error` in the environmental snapshot. Use `--period` to set the environmental sampling interval and `--baseline-samples` to set the number of valid startup readings used for each sensor's median baseline. Gas readings report raw ADC counts, voltage, and baseline-relative response when ready. The OLED is optional and camera capture retries failures. Camera shutdown is best effort if its OS driver blocks. The camera handler receives frames in memory.
 
+## Calibrate the air sensors
+
+Start each session in air that represents the usual background for that location. Allow the sensors to warm up first. After moving the Pi or after a major change in conditions, stop the process and start it again in representative air. Each run builds fresh references in memory. The live runner and recorder use the same calibration.
+
+```sh
+python main.py --no-audio --no-camera
+```
+
+Wait for `Air calibration tracking` before introducing a scent. Each sensor starts with a sliding window of 30 consecutive valid samples. Its gas readings must stay within 15% of the median, and the first and second half medians must agree within 5%. An unstable sensor keeps sampling while the others can report their results. The BME688 uses the same accepted window for temperature, relative humidity, pressure and gas resistance.
+
+Each snapshot includes `air_calibration.state`. The `sensors` list identifies channels waiting for calibration, holding updates or reporting errors.
+
+| State | Meaning |
+| --- | --- |
+| `collecting_baseline` | At least one sensor still needs a stable window. |
+| `tracking` | All references follow slow changes. By default, a steady shift within the allowed range moves the baseline halfway in five minutes of continuous sampling. |
+| `held` | A gas channel differs from its reference by more than 15%. All references pause while readings continue. Tracking resumes when all return within range. |
+| `invalid_reading` | A missing or invalid sample pauses adaptation. Check individual sensor statuses. |
+| `fixed` | Startup calibration succeeded and automatic updates are disabled. |
+
+Raw readings are preserved. A gas response of 1 means the current value matches the local reference. BME688 `delta_temperature_c`, `delta_humidity_pct` and `delta_pressure_hpa` report current minus baseline in °C, percentage points and hPa. The corresponding `baseline_*` fields store the references. These features describe local conditions. They do not establish a physical correction for weather or a gas concentration.
+
+Use `--baseline-half-life 0` to freeze the initial references during controlled scent tests. Small sustained changes can otherwise blend into the background. Use `--baseline-samples` to change the startup window. The stability and hold thresholds in `config.py` are experimental. An odor already present throughout calibration will be part of the reference.
+
 ## Record an air baseline
 
 Run this on the Pi in its Python environment after the gas sensors have stabilized. Record in representative background air, before introducing a test scent.
@@ -73,13 +97,31 @@ Run this on the Pi in its Python environment after the gas sensors have stabiliz
 python record_air_baseline.py --seconds 300
 ```
 
-The script samples the NH3-sensitive sensor, MQ-135, and BME688 once per second by default. It writes one JSON line per snapshot to a new file under `~/blockscope-recordings/` and prints the path. Use `--output` to choose a new file or Ctrl+C to end the session early. Each row keeps the sensor readings, timestamps, and status fields and adds the `normal` label, a session ID, and `all_sensors_ready`. The latter becomes true when all three sensors have valid readings and their startup baselines are ready. Keep this session together when splitting future training data. `--mock` produces explicitly synthetic rows for testing.
+The script samples the NH3-sensitive sensor, MQ-135, and BME688 once per second by default. It writes one JSON line per snapshot to a new file under `~/blockscope-recordings/` and prints the path. Use `--output` to choose a new file or Ctrl+C to end the session early. Each row keeps the sensor readings, timestamps, and status fields and adds a label (default `normal`), a session ID, and `all_sensors_ready`. The latter becomes true when all three sensors have valid readings and their startup baselines are ready. Keep each session together when splitting training data. `--mock` produces explicitly synthetic rows for testing.
 
-The recorder uses the air sensors only, so it can run while the audio-only runner loads YAMNet. Stop any full runner that is already polling the air sensors before starting the recorder.
+The recorder uses the air sensors only, so it can run while the audio-only runner loads YAMNet. Stop any full runner that is already polling the air sensors before starting the recorder. For normal training examples, select ready rows in the `tracking` or `fixed` state and review the session for unexpected odors. A held row can still have valid readings.
+
+## Train and run the scent classifier
+
+Start an independent recording in background air for each scent. When the recorder prints `Baseline ready`, introduce the sample. The recorder waits 15 seconds before applying the label. Adjust `--exposure-delay` for the sensor response, and keep the sample present while labeled rows are recorded. Scent recordings use a fixed local reference by default. Use the same sampling period across sessions.
+
+```sh
+python "$HOME/BlockScope/raspberry_pi/record_air_baseline.py" --label coffee --seconds 300
+```
+
+Collect multiple independent sessions each for `normal`, `coffee`, and any future labels, across different days and conditions. Place the resulting JSONL files under the training data directory without joining sessions. Run the trainer on the Pi or on a laptop with the same code and copy the resulting JSON to the Pi. The trainer needs `normal` and at least one scent, skips mock rows, and replays calibration for older recordings. It reports results on one held-out session per label when every label has at least two sessions, then fits the export on all available sessions.
+
+```sh
+python "$HOME/BlockScope/raspberry_pi/train_scent.py" "$HOME/BlockScope/data/air" --output "$HOME/scent-model.json"
+python -u "$HOME/BlockScope/raspberry_pi/main.py" --no-audio --no-camera --scent-model "$HOME/scent-model.json"
+```
+
+Every five consecutive ready samples, the runner adds `scent` to the environmental snapshot. The model uses median gas responses on a log scale and median temperature, humidity and pressure offsets. It compares these six features to one centroid per label, with less weight on weather. It reports `unknown` when the nearest centroid is too far away or the closest two are too similar. The distance measures similarity in the model's feature space. The JSON contains only feature scales, class centers and distance thresholds, and requires no additional Python packages. For fixed-reference live tests, pass `--baseline-half-life 0`.
 
 ## Code layout
 
 - `config.py`: addresses, channels, divider and target rates.
+- `air_calibration.py` computes local references and relative readings for the air sensors.
 - `drivers.py`: I2C hardware driver wrappers
 - `audio_driver.py`: USB capture, rolling windows, resampling and separate processing worker.
 - `yamnet_model.py`: optional local TensorFlow Hub classifier (not required for normal operation).

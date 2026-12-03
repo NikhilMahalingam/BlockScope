@@ -3,14 +3,16 @@ import argparse
 import logging
 import math
 import queue
-import statistics
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import config as c
 import handlers as h
+from air_calibration import AirCalibration, add_calibration_args, validate_calibration_args
 from drivers import Display, EnvironmentalSensor
+from scent_model import ScentModel, ScentWindow
 
 # Confirm against your actual wiring.
 NH3_VCC = 3.3
@@ -37,49 +39,24 @@ def finite(value):
     return value if math.isfinite(value) else None
 
 
-class Baseline:
-    def __init__(self, samples):
-        self.samples = []
-        self.target = samples
-        self.reference = None
-
-    def response(self, value):
-        if value is None or not math.isfinite(value) or value <= 0:
-            return None, None, 'invalid_reading'
-        if self.reference is None:
-            self.samples.append(value)
-            if len(self.samples) < self.target:
-                return None, None, 'collecting_baseline'
-            self.reference = statistics.median(self.samples)
-        ratio = self.reference / value
-        return ratio, 100 * (1 - value / self.reference), 'ready'
-
-
-def gas_reading(raw, adc_v, supply, divider, load, baseline):
-    sensor_v = adc_v / divider
+def gas_reading(raw, adc_v, supply, divider, load):
+    adc_v = finite(adc_v)
+    sensor_v = adc_v / divider if adc_v is not None else None
     # Valid for the standard unbuffered resistive sensor/load topology.
-    valid = 0 < adc_v <= 3.3 and 0 < sensor_v < supply
+    valid = adc_v is not None and 0 < adc_v <= 3.3 and 0 < sensor_v < supply
     k = supply / sensor_v - 1 if valid else None
-    response, change, status = baseline.response(k)
     return dict(timestamp=timestamp(), raw_adc=raw, adc_voltage_v=adc_v,
                 voltage_v=sensor_v, supply_voltage_v=supply,
-                rs_over_rl=k, estimated_rs_ohm=k * load if k is not None and load is not None else None,
-                baseline_rs_over_rl=baseline.reference,
-                gas_response=response, resistance_decrease_pct=change,
-                status=status)
+                rs_over_rl=k, estimated_rs_ohm=k * load if k is not None and load is not None else None)
 
 
-def bme_reading(values, baseline):
+def bme_reading(values):
     r = finite(values['gas_resistance_ohm'])
-    response, change, status = baseline.response(r)
     return dict(timestamp=timestamp(),
                 temperature_c=finite(values['temperature_c']),
                 humidity_pct=finite(values['humidity_pct']),
                 pressure_hpa=finite(values['pressure_hpa']),
-                gas_resistance_ohm=r,
-                baseline_gas_resistance_ohm=baseline.reference,
-                gas_response=response, resistance_decrease_pct=change,
-                status=status)
+                gas_resistance_ohm=r)
 
 
 def camera_worker(stop):
@@ -157,8 +134,9 @@ def start_audio(args, stop, failed, publish):
     return workers
 
 
-def acquisition(stop, args, get_audio, *, record_snapshot=None):
-    baselines = {name: Baseline(args.baseline_samples) for name in ('nh3', 'mq135', 'bme688')}
+def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None):
+    calibration = AirCalibration(args.baseline_samples, args.baseline_half_life, args.period)
+    scent_window = ScentWindow(args.period) if scent_model is not None else None
     # An unbuffered MQ-135 output sees the divider in parallel with its load.
     mq_load = MQ135_RL
     if mq_load is not None:
@@ -203,28 +181,42 @@ def acquisition(stop, args, get_audio, *, record_snapshot=None):
                 log.exception('Cloud telemetry startup failed; environmental sampling continues')
 
         sources = (
-            ('nh3', lambda: gas_reading(*read_adc('nh3'), NH3_VCC, 1.0, NH3_RL, baselines['nh3']), h.handle_nh3),
-            ('mq135', lambda: gas_reading(*read_adc('mq135'), MQ135_VCC, MQ_DIVIDER, mq_load, baselines['mq135']), h.handle_mq135),
-            ('bme688', lambda: bme_reading(read_bme(), baselines['bme688']), h.handle_bme688),
+            ('nh3', lambda: gas_reading(*read_adc('nh3'), NH3_VCC, 1.0, NH3_RL), h.handle_nh3),
+            ('mq135', lambda: gas_reading(*read_adc('mq135'), MQ135_VCC, MQ_DIVIDER, mq_load), h.handle_mq135),
+            ('bme688', lambda: bme_reading(read_bme()), h.handle_bme688),
         )
         readings = {}
+        previous_state = None
         next_sample = next_display = time.monotonic()
         while not stop.is_set():
             now = time.monotonic()
             if now >= next_sample:
                 next_sample = now + args.period
-                for name, read, handle in sources:
+                for name, read, _ in sources:
                     try:
-                        reading = read()
+                        readings[name] = read()
                     except Exception as exc:
                         log.exception('%s read failed', name)
                         readings[name] = dict(timestamp=timestamp(), status='read_error', error=str(exc))
+                calibration_info = calibration.update(readings, now)
+                if calibration_info != previous_state:
+                    sensors = ', '.join(calibration_info['sensors'])
+                    log.info('Air calibration %s%s', calibration_info['state'],
+                             f' ({sensors})' if sensors else '')
+                    previous_state = calibration_info
+                for name, _, handle in sources:
+                    reading = readings[name]
+                    if reading['status'] == 'read_error':
                         continue
-                    readings[name] = reading
                     safe_call(f'{name} handler', handle, dict(reading))
                     if cloud is not None and reading['status'] != 'invalid_reading':
                         safe_call(f'queue {name} telemetry', getattr(cloud, f'send_{name}'), dict(reading))
-                snapshot = dict(type='environmental_snapshot', timestamp=timestamp(), **readings)
+                snapshot = dict(type='environmental_snapshot', timestamp=timestamp(),
+                                air_calibration=calibration_info, **readings)
+                if scent_window is not None:
+                    features = scent_window.update(snapshot, now)
+                    if features is not None:
+                        snapshot['scent'] = scent_model.predict(features)
                 audio = get_audio()
                 if audio is not None:
                     snapshot['microphone'] = audio
@@ -261,8 +253,9 @@ def main():
     parser.add_argument('--no-oled', action='store_true')
     parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
-    parser.add_argument('--baseline-samples', type=int, default=c.BASELINE_SAMPLES)
+    add_calibration_args(parser)
     parser.add_argument('--cloud', action='store_true', help='Queue environmental data to server_client')
+    parser.add_argument('--scent-model', type=Path, help='Local scent model JSON from train_scent.py')
     audio_mode = parser.add_mutually_exclusive_group()
     audio_mode.add_argument('--audio-only', action='store_true', help='Skip I2C sensors, OLED and camera')
     audio_mode.add_argument('--no-audio', action='store_true', help='Skip USB microphone capture')
@@ -272,17 +265,28 @@ def main():
     model_mode.add_argument('--yamnet', action='store_true', help='Run pretrained YAMNet locally')
     model_mode.add_argument('--mock-events', action='store_true', help='Use synthetic audio and scripted scores')
     args = parser.parse_args()
-    if not math.isfinite(args.period) or args.period <= 0 or args.baseline_samples < 1:
-        parser.error('period and baseline samples must be positive')
+    validate_calibration_args(parser, args)
+    if not math.isfinite(args.period) or args.period <= 0:
+        parser.error('period must be finite and positive')
     if not math.isfinite(args.seconds) or args.seconds < 0:
         parser.error('seconds must be finite and nonnegative')
     if args.no_audio and (args.yamnet or args.mock_events or args.audio_device is not None):
         parser.error('--no-audio cannot be combined with a device or classifier')
+    if args.audio_only and args.scent_model is not None:
+        parser.error('--scent-model requires environmental sampling')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.list_audio:
         import sounddevice as sd
         print(sd.query_devices())
         return 0
+    scent_model = None
+    if args.scent_model is not None:
+        try:
+            scent_model = ScentModel.load(args.scent_model.expanduser())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            parser.error(f'Could not load scent model: {exc}')
+        if args.period != scent_model.period_s:
+            parser.error(f'Use --period {scent_model.period_s:g} to match the scent model recordings')
 
     stop, audio_stop, audio_failed = threading.Event(), threading.Event(), threading.Event()
     workers = []
@@ -324,7 +328,7 @@ def main():
         if args.audio_only:
             audio_stop.wait()
         else:
-            acquisition(stop, args, get_audio)
+            acquisition(stop, args, get_audio, scent_model=scent_model)
     except KeyboardInterrupt:
         log.info('Stopping')
     finally:
