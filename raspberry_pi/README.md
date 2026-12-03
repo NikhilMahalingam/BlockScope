@@ -116,7 +116,19 @@ python "$HOME/BlockScope/raspberry_pi/train_scent.py" "$HOME/BlockScope/data/air
 python -u "$HOME/BlockScope/raspberry_pi/main.py" --no-audio --no-camera --scent-model "$HOME/scent-model.json"
 ```
 
-Every five consecutive ready samples, the runner adds `scent` to the environmental snapshot. The model uses median gas responses on a log scale and median temperature, humidity and pressure offsets. It compares these six features to one centroid per label, with less weight on weather. It reports `unknown` when the nearest centroid is too far away or the closest two are too similar. The distance measures similarity in the model's feature space. The JSON contains only feature scales, class centers and distance thresholds, and requires no additional Python packages. For fixed-reference live tests, pass `--baseline-half-life 0`.
+The runner starts a scent episode when any gas channel reaches 15% deviation from its local reference and the deviation has increased by 12 percentage points within the last three samples. Five consecutive elevated readings supply the features for one prediction, which appears as `scent` in the environmental snapshot. The detector rearms after three samples with all gas channels within 7.5% of baseline. These starting thresholds are in `config.py`.
+
+The model uses median gas responses on a log scale and median temperature, humidity and pressure offsets. It compares these six features to one centroid per label, with less weight on weather. It reports `unknown` when the nearest centroid is too far away or the closest two are too similar. The distance measures similarity in the model's feature space. The JSON contains feature scales, class centers and distance thresholds. For fixed-reference live tests, pass `--baseline-half-life 0`.
+
+### Local alerts
+
+An episode produces one JSON `alert` when its scent prediction matches a label in `CONCERNING_SCENTS` in `config.py`. The initial list is `smoke`, `burning`, `fuel` and `ammonia`. Use the same spelling in the allowlist and training labels. Each detected acoustic episode also produces one alert with the same event ID as its `acoustic_event`. Both alert types go to stdout and include the source, label, timestamp, event ID, and whether the input was synthetic.
+
+To view both types after training a scent model, run:
+
+```sh
+python -u "$HOME/BlockScope/raspberry_pi/main.py" --no-camera --yamnet --audio-device 1 --scent-model "$HOME/scent-model.json" | grep --line-buffered '"type": "alert"'
+```
 
 ## Code layout
 
@@ -175,7 +187,7 @@ The second command prints one line when each event starts. Try a recording of a 
 
 Baby cries, sobbing and wailing share one crying event. Coughing requires sustained evidence. Car, truck and train horns share one horn event. Glass breaking can be recognized from shattering or from glass and breaking scored together in the same window. Thunder requires three seconds of low scores before the episode closes. Treat all categories as sound descriptions. A fire sound or a cough alone cannot establish an emergency.
 
-Each episode emits a JSON `acoustic_event` with `phase: detected`, then an `ended` record with the same `event_id`. Use `phase: detected` to trigger an alert. Edit `RULES` in `event_config.py` to choose which sounds produce events. A transient can trigger on the first window that reaches its threshold. A sustained sound needs consecutive high-scoring windows spanning its configured persistence. The default release requires scores to stay below their release thresholds for 0.96 s.
+Each episode emits a JSON `acoustic_event` with `phase: detected`, a local `alert`, and then an `ended` record with the same `event_id`. Edit `RULES` in `event_config.py` to choose which sounds produce events. A transient can trigger on the first window that reaches its threshold. A sustained sound needs consecutive high-scoring windows spanning its configured persistence. The default release requires scores to stay below their release thresholds for 0.96 s.
 
 When gunfire and explosion both reach their start thresholds, the higher score selects the event label. That event stays open until both scores have cleared, so later windows cannot open a second event for the same burst. `Cap gun` alone does not trigger a gunfire event. Other categories can be active concurrently. Siren variants share an event and a report can include the highest-scoring eligible subtype.
 

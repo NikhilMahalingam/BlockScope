@@ -1,11 +1,14 @@
 """Feature extraction and dependency-free inference for the scent classifier."""
+from collections import deque
 from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
 from statistics import median
+from uuid import uuid4
 
 from air_calibration import GAS_KEYS, WEATHER
+import config as c
 
 
 FEATURES = tuple(f'log_{name}_gas_response' for name in GAS_KEYS) + WEATHER
@@ -40,10 +43,12 @@ class ScentWindow:
         self.last_time = None
 
     def update(self, snapshot, now):
+        return self.add(scent_features(snapshot), now)
+
+    def add(self, features, now):
         if self.last_time is not None and not 0 < now - self.last_time <= 2 * self.period_s:
             self.rows.clear()
         self.last_time = now
-        features = scent_features(snapshot)
         if features is None:
             self.rows.clear()
             return None
@@ -53,6 +58,63 @@ class ScentWindow:
             self.rows.clear()
             return result
         return None
+
+
+class ScentTrigger:
+    """Classify once after a sharp change, then wait for gas readings to clear."""
+
+    def __init__(self, model):
+        self.model = model
+        self.window = ScentWindow(model.period_s)
+        self.recent = deque(maxlen=c.SCENT_RISE_SAMPLES)
+        self.last_time = None
+        self.event_id = None
+        self.trigger_sensor = None
+        self.classified = False
+        self.quiet = 0
+
+    def update(self, snapshot, now):
+        features = scent_features(snapshot)
+        if features is None or (self.last_time is not None
+                                and not 0 < now - self.last_time <= 2 * self.model.period_s):
+            self.recent.clear()
+            self.quiet = 0
+            self.window.add(None, now)
+        self.last_time = now
+        if features is None:
+            return None
+
+        # The sensors can respond in either direction. Use the magnitude of the
+        # calibrated resistance change to trigger, and keep the sign for ML.
+        deviations = {name: abs(snapshot[name]['resistance_decrease_pct']) for name in GAS_KEYS}
+        if self.event_id is None and self.recent:
+            previous = self.recent[0]
+            for name, value in deviations.items():
+                if value >= c.SCENT_TRIGGER_PCT and value - previous[name] >= c.SCENT_RISE_PCT:
+                    self.event_id = str(uuid4())
+                    self.trigger_sensor = name
+                    self.classified = False
+                    break
+        self.recent.append(deviations)
+
+        if self.event_id is None:
+            return None
+        if max(deviations.values()) <= c.SCENT_CLEAR_PCT:
+            self.quiet += 1
+            self.window.add(None, now)
+            if self.quiet >= c.SCENT_CLEAR_SAMPLES:
+                self.event_id = None
+            return None
+
+        self.quiet = 0
+        if self.classified:
+            return None
+        window = self.window.add(features, now)
+        if window is None:
+            return None
+        self.classified = True
+        return dict(self.model.predict(window), event_id=self.event_id,
+                    trigger_sensor=self.trigger_sensor)
 
 
 def distance(features, center, scales):

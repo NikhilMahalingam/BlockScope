@@ -29,8 +29,16 @@ def handle_audio(waveform, sample_rate, timestamp):
     return {}
 
 
-def report_event(event):
+def report_alert(source, label, event_id, timestamp, *, synthetic):
+    emit(dict(type='alert', source=source, label=label, event_id=event_id,
+              timestamp=timestamp, status='unverified', synthetic=synthetic))
+
+
+def report_event(event, *, synthetic=False):
     emit(dict(type='acoustic_event', **event))
+    if event['phase'] == 'detected':
+        report_alert('acoustic', event['event'], event['event_id'], event['timestamp'],
+                     synthetic=synthetic)
 
 
 def handle_camera(frame, timestamp):

@@ -6,13 +6,14 @@ import queue
 import threading
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import config as c
 import handlers as h
 from air_calibration import AirCalibration, add_calibration_args, validate_calibration_args
 from drivers import Display, EnvironmentalSensor
-from scent_model import ScentModel, ScentWindow
+from scent_model import ScentModel, ScentTrigger
 
 # Confirm against your actual wiring.
 NH3_VCC = 3.3
@@ -113,7 +114,8 @@ def start_audio(args, stop, failed, publish):
             detector = EventDetector(hop_s=c.AUDIO_HOP_SECONDS,
                                      model='mock_yamnet' if args.mock_events else 'yamnet')
         ready.set()
-        inference_worker(stop, pending, publish, h.handle_audio, classifier, detector, h.report_event)
+        report = partial(h.report_event, synthetic=mock_audio)
+        inference_worker(stop, pending, publish, h.handle_audio, classifier, detector, report)
 
     def guarded(target):
         try:
@@ -136,7 +138,7 @@ def start_audio(args, stop, failed, publish):
 
 def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None):
     calibration = AirCalibration(args.baseline_samples, args.baseline_half_life, args.period)
-    scent_window = ScentWindow(args.period) if scent_model is not None else None
+    scent_trigger = ScentTrigger(scent_model) if scent_model is not None else None
     # An unbuffered MQ-135 output sees the divider in parallel with its load.
     mq_load = MQ135_RL
     if mq_load is not None:
@@ -213,15 +215,18 @@ def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None
                         safe_call(f'queue {name} telemetry', getattr(cloud, f'send_{name}'), dict(reading))
                 snapshot = dict(type='environmental_snapshot', timestamp=timestamp(),
                                 air_calibration=calibration_info, **readings)
-                if scent_window is not None:
-                    features = scent_window.update(snapshot, now)
-                    if features is not None:
-                        snapshot['scent'] = scent_model.predict(features)
+                scent = scent_trigger.update(snapshot, now) if scent_trigger is not None else None
+                if scent is not None:
+                    snapshot['scent'] = scent
                 audio = get_audio()
                 if audio is not None:
                     snapshot['microphone'] = audio
                 if record_snapshot is None:
                     safe_call('sensor fusion handler', h.handle_sensor_fusion, snapshot)
+                    if (scent is not None and scent['label'] in c.CONCERNING_SCENTS
+                            and scent['label'] not in ('normal', 'unknown')):
+                        h.report_alert('scent', scent['label'], scent['event_id'], snapshot['timestamp'],
+                                       synthetic=args.mock)
                 else:
                     record_snapshot(snapshot)
 
