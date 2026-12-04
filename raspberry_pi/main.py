@@ -15,6 +15,7 @@ from pathlib import Path
 import config as c
 import handlers as h
 from air_calibration import AirCalibration, add_calibration_args, validate_calibration_args
+from alert_camera import LatestFrame, camera_stream
 from drivers import Display, EnvironmentalSensor
 from scent_model import ScentModel, ScentTrigger
 
@@ -63,31 +64,27 @@ def bme_reading(values):
                 gas_resistance_ohm=r)
 
 
-def camera_worker(stop):
-    import cv2
-
+def camera_worker(stop, backend, device, latest_frame):
     while not stop.is_set():
-        cap = None
         try:
-            cap = cv2.VideoCapture(c.CAMERA_DEVICE, cv2.CAP_V4L2)
-            if not cap.isOpened():
-                raise RuntimeError('Cannot open UVC camera')
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, c.CAMERA_WIDTH)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, c.CAMERA_HEIGHT)
-            next_frame = 0.0
-            while not stop.is_set():
-                ok, frame = cap.read()
-                if not ok:
-                    raise RuntimeError('Camera frame capture failed')
-                now = time.monotonic()
-                if now >= next_frame:
-                    safe_call('camera handler', h.handle_camera, frame, timestamp())
-                    next_frame = now + 1 / c.CAMERA_HANDLER_HZ
+            with camera_stream(backend, device) as read_frame:
+                next_frame = 0.0
+                while not stop.is_set():
+                    frame = read_frame()
+                    now = time.monotonic()
+                    if latest_frame is None and now < next_frame:
+                        continue
+                    captured_at = timestamp()
+                    if latest_frame is not None:
+                        latest_frame.publish(frame, captured_at, now)
+                    if now >= next_frame:
+                        safe_call('camera handler', h.handle_camera, frame, captured_at)
+                        next_frame = now + 1 / c.CAMERA_HANDLER_HZ
         except Exception as exc:
             h.handle_error('camera', exc)
         finally:
-            if cap is not None:
-                cap.release()
+            if latest_frame is not None:
+                latest_frame.clear()
         stop.wait(2)
 
 
@@ -261,6 +258,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mock', action='store_true', help='Use synthetic sensor readings and audio')
     parser.add_argument('--no-camera', action='store_true')
+    parser.add_argument('--camera-backend', choices=('uvc', 'picamera2'), default='uvc',
+                        help='USB webcam (default) or Raspberry Pi ribbon camera')
+    parser.add_argument('--camera-device', default=str(c.CAMERA_DEVICE),
+                        help='Camera index or a /dev/video path for USB webcams')
+    parser.add_argument('--alert-photos', action='store_true',
+                        help='Save a JPEG with Firestore alerts, including in audio-only mode')
     parser.add_argument('--no-oled', action='store_true')
     parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
@@ -270,7 +273,8 @@ def main():
     parser.add_argument('--device-id', default=gethostname(), help='Device identifier stored with Firestore alerts')
     parser.add_argument('--scent-model', type=Path, help='Local scent model JSON from train_scent.py')
     audio_mode = parser.add_mutually_exclusive_group()
-    audio_mode.add_argument('--audio-only', action='store_true', help='Skip I2C sensors, OLED and camera')
+    audio_mode.add_argument('--audio-only', action='store_true',
+                            help='Skip I2C sensors and OLED. Camera runs only with --alert-photos.')
     audio_mode.add_argument('--no-audio', action='store_true', help='Skip USB microphone capture')
     parser.add_argument('--audio-device', help='PortAudio input device index or name')
     parser.add_argument('--list-audio', action='store_true', help='List PortAudio devices and exit')
@@ -287,6 +291,11 @@ def main():
         parser.error('--no-audio cannot be combined with a device or classifier')
     if args.audio_only and args.scent_model is not None:
         parser.error('--scent-model requires environmental sampling')
+    if args.alert_photos and (args.no_camera or args.firestore_project is None):
+        parser.error('--alert-photos requires --firestore-project and an enabled camera')
+    camera_device = int(args.camera_device) if args.camera_device.isdecimal() else args.camera_device
+    if args.camera_backend == 'picamera2' and not isinstance(camera_device, int):
+        parser.error('--camera-backend picamera2 requires a numeric camera index')
     if args.firestore_project is not None and not re.fullmatch(r'[a-z][a-z0-9-]*', args.firestore_project):
         parser.error('--firestore-project must be a Google Cloud project ID')
     if not args.device_id.strip():
@@ -306,11 +315,24 @@ def main():
             parser.error(f'Use --period {scent_model.period_s:g} to match the scent model recordings')
 
     firestore_alerts = alert_sink = None
+    latest_frame = LatestFrame() if args.alert_photos else None
+
+    def queue_alert(alert, evidence):
+        photo = None
+        if latest_frame is not None and not alert['synthetic']:
+            try:
+                photo = latest_frame.photo()
+                if photo is None:
+                    log.info('No camera photo available for event %s', alert['event_id'])
+            except Exception as exc:
+                h.handle_error(f'camera photo for event {alert["event_id"]}', exc)
+        firestore_alerts.enqueue(alert, evidence, photo=photo)
+
     if args.firestore_project is not None:
         try:
             from firestore_alerts import FirestoreAlerts
             firestore_alerts = FirestoreAlerts(args.firestore_project, args.device_id)
-            alert_sink = firestore_alerts.enqueue
+            alert_sink = queue_alert
         except ImportError as exc:
             parser.error(f'Install google-cloud-firestore to enable Firestore: {exc}')
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
@@ -339,6 +361,11 @@ def main():
             return dict(audio[1])
 
     try:
+        if not args.mock and not args.no_camera and (not args.audio_only or args.alert_photos):
+            camera = threading.Thread(name='camera', target=camera_worker,
+                                      args=(stop, args.camera_backend, camera_device, latest_frame), daemon=True)
+            camera.start()
+            workers.append(camera)
         if not args.no_audio:
             try:
                 workers.extend(start_audio(args, audio_stop, audio_failed, publish_audio, alert_sink=alert_sink))
@@ -346,10 +373,6 @@ def main():
                 log.exception('Audio startup failed')
                 audio_failed.set()
                 audio_stop.set()
-        if not args.audio_only and not args.mock and not args.no_camera:
-            camera = threading.Thread(name='camera', target=camera_worker, args=(stop,), daemon=True)
-            camera.start()
-            workers.append(camera)
         if args.seconds > 0:
             timer = threading.Timer(args.seconds, stop_run)
             timer.start()

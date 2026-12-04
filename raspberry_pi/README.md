@@ -106,10 +106,12 @@ The recorder uses the air sensors only, so it can run while the audio-only runne
 Start an independent recording in background air for each scent. When the recorder prints `Baseline ready`, introduce the sample. The recorder waits 15 seconds before applying the label. Adjust `--exposure-delay` for the sensor response, and keep the sample present while labeled rows are recorded. Scent recordings use a fixed local reference by default. Use the same sampling period across sessions.
 
 ```sh
-python "$HOME/BlockScope/raspberry_pi/record_air_baseline.py" --label coffee --seconds 300
+python "$HOME/BlockScope/raspberry_pi/record_air_baseline.py" --label garbage --seconds 300
 ```
 
-Collect multiple independent sessions each for `normal`, `coffee`, and any future labels, across different days and conditions. Place the resulting JSONL files under the training data directory without joining sessions. Run the trainer on the Pi or on a laptop with the same code and copy the resulting JSON to the Pi. The trainer needs `normal` and at least one scent, skips mock rows, and replays calibration for older recordings. It reports results on one held-out session per label when every label has at least two sessions, then fits the export on all available sessions.
+Sampling starts as soon as the script runs. The file includes calibration and settling readings with a `null` label so training can skip them. From another Python script, call `record_air_session("garbage", seconds=300)` from `record_air_baseline` to get the file path and sample counts. Use `--label trash` to match the current alert label for garbage.
+
+Collect multiple independent sessions for `normal` and for each scent label, across different days and conditions. Place the resulting JSONL files under the training data directory without joining sessions. Run the trainer on the Pi or on a laptop with the same code and copy the resulting JSON to the Pi. The trainer needs `normal` and at least one scent, skips mock rows, and replays calibration for older recordings. It reports results on one held-out session per label when every label has at least two sessions, then fits the export on all available sessions.
 
 ```sh
 python "$HOME/BlockScope/raspberry_pi/train_scent.py" "$HOME/BlockScope/data/air" --output "$HOME/scent-model.json"
@@ -141,6 +143,7 @@ The `block-scope` Google Cloud project uses the default Firestore Standard datab
 | `detected_at`, `stored_at` | Firestore timestamps from the Pi and the database server |
 | `status` | Initially `unverified` |
 | `evidence` | Sound model label and score, or scent distance, window size, and trigger sensor |
+| `photo` | Optional capture timestamp, dimensions, size, and photo document path |
 | `schema_version`, `synthetic` | Format version and whether the alert came from a mock run |
 
 Use `detected_at` to sort an event list. `stored_at` can be later when the Pi reconnects. The uploader stores pending alerts in SQLite under `~/.local/state/blockscope/` and retries in a background thread, including after restart. Using the alert ID as the document ID makes a repeated upload safe. Raw audio, sensor snapshots and mock alerts stay out of the cloud collection.
@@ -165,6 +168,19 @@ For both sources, replace `--audio-only` with `--no-camera --scent-model "$HOME/
 Use the [React alert dashboard](../dashboard/README.md) to view and filter those alerts from your laptop.
 
 To test synthetic uploads, point `FIRESTORE_EMULATOR_HOST` at a running Firestore emulator, use its project ID in `--firestore-project`, and run with `--audio-only --mock-events --seconds 10`. Emulator uploads use a separate local queue. [Connect to the Firestore Emulator](https://firebase.google.com/docs/emulator-suite/connect_firestore)
+
+### Attach camera photos to alerts
+
+Add `--alert-photos` to save one JPEG for each real sound or scent alert. To test with sound and a ribbon-connected Raspberry Pi Camera Module, install Picamera2 and run this in the Pi's activated environment:
+
+```sh
+sudo apt install -y python3-picamera2 --no-install-recommends
+python -u "$HOME/BlockScope/raspberry_pi/main.py" --audio-only --yamnet --audio-device 1 --camera-backend picamera2 --alert-photos --firestore-project block-scope --device-id pi_001
+```
+
+Picamera2 must be visible in the Pi's virtual environment. The Raspberry Pi OS package is available to a virtual environment created with `--system-site-packages`. For a USB webcam, omit `--camera-backend picamera2` and pass `--camera-device` if the camera uses a different index or device path. To enable both alert sources, replace `--audio-only` with `--scent-model "$HOME/scent-model.json"`.
+
+When an alert is raised, the runner uses the newest frame from the previous two seconds. JPEGs are capped at 256 KiB. If the camera is unavailable, the Pi still stores the alert. The event's `photo` field points to `events/{event_id}/photos/snapshot`, which stores the JPEG as Firestore bytes. In the Firestore console, open the event document, choose its `photos` subcollection, and open `snapshot`. If Wi-Fi drops, the alert and photo retry together from the local queue.
 
 ## Code layout
 
@@ -210,7 +226,7 @@ python main.py --mock-events --audio-only --seconds 15
 python -u main.py --audio-only --yamnet --audio-device 1 | grep --line-buffered '"type": "acoustic_event".*"phase": "detected"'
 ```
 
-`--audio-only` skips the environmental sensors, OLED and camera. `--mock-events` uses scripted scores and synthetic audio. `--mock --audio-only --yamnet` runs the pretrained model on a synthetic tone to check the inference pipeline without a microphone.
+`--audio-only` skips the environmental sensors and OLED. It starts the camera only with `--alert-photos`. `--mock-events` uses scripted scores and synthetic audio. `--mock --audio-only --yamnet` runs the pretrained model on a synthetic tone to check the inference pipeline without a microphone.
 
 The second command prints one line when each event starts. Try a recording of a siren, a car horn or thunder at normal listening volume. To inspect the model's predictions when a sound is missed, remove the pipe and look for `audio_reading` records.
 

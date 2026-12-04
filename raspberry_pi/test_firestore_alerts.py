@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from alert_camera import AlertPhoto
+
 try:
     from firestore_alerts import Conflict, FirestoreAlerts, firestore
 except ImportError:
@@ -88,3 +90,36 @@ class FirestoreAlertTests(unittest.TestCase):
         self.assertEqual(document['source'], 'scent')
         self.assertTrue(document['synthetic'])
         self.assertEqual(self.pending_count(store), 0)
+
+    @patch('firestore_alerts.firestore.Client')
+    def test_photo_and_event_travel_together_after_restart(self, make_client):
+        offline, online = Mock(), Mock()
+        offline.batch.return_value.commit.side_effect = TimeoutError('offline')
+        make_client.side_effect = [offline, online]
+        jpeg = b'\xff\xd8fixture\xff\xd9'
+        photo = AlertPhoto(self.alert['timestamp'], 640, 480, jpeg)
+        store = self.store()
+        try:
+            store.enqueue(self.alert, {}, photo=photo)
+        finally:
+            store.close()
+        self.assertEqual(self.pending_count(store), 1)
+
+        resumed = self.store()
+        resumed.close()
+        self.assertEqual(self.pending_count(resumed), 0)
+        batch = online.batch.return_value
+        batch.commit.assert_called_once()
+        event_ref = online.collection.return_value.document.return_value
+        photo_ref = event_ref.collection.return_value.document.return_value
+        event_ref.collection.assert_called_once_with('photos')
+        event_ref.collection.return_value.document.assert_called_once_with('snapshot')
+        (written_event, event), (written_photo, image) = [
+            call.args for call in batch.create.call_args_list
+        ]
+        self.assertIs(written_event, event_ref)
+        self.assertIs(written_photo, photo_ref)
+        self.assertEqual(event['photo']['document_path'], 'events/episode-1/photos/snapshot')
+        self.assertEqual(event['photo']['captured_at'].tzinfo, timezone.utc)
+        self.assertNotIn('_queued_jpeg', event)
+        self.assertEqual(image, {'jpeg': jpeg, 'content_type': 'image/jpeg'})

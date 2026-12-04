@@ -1,4 +1,5 @@
 """Durable local queue for alert documents sent to Firestore."""
+from base64 import b64decode, b64encode
 from contextlib import closing
 from datetime import datetime
 import json
@@ -11,6 +12,7 @@ import threading
 from google.api_core.exceptions import Conflict
 from google.cloud import firestore
 
+from alert_camera import MAX_JPEG_BYTES
 
 log = logging.getLogger(__name__)
 RETRY_SECONDS = 10
@@ -24,7 +26,7 @@ class FirestoreAlerts:
         emulator_host = os.environ.get('FIRESTORE_EMULATOR_HOST')
         self.emulator = bool(emulator_host)
         state_dir = state_dir or Path.home() / '.local' / 'state' / 'blockscope'
-        state_dir.mkdir(parents=True, exist_ok=True)
+        state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         target = 'emulator' if self.emulator else 'cloud'
         self.path = state_dir / f'firestore-{target}-{project}.sqlite3'
         self._lock = threading.Lock()
@@ -45,7 +47,7 @@ class FirestoreAlerts:
             self._db.close()
             raise
 
-    def enqueue(self, alert, evidence):
+    def enqueue(self, alert, evidence, *, photo=None):
         if alert['synthetic'] and not self.emulator:
             return
         document = {
@@ -59,6 +61,17 @@ class FirestoreAlerts:
             'synthetic': alert['synthetic'],
             'evidence': evidence,
         }
+        if photo is not None and 0 < len(photo.jpeg) <= MAX_JPEG_BYTES:
+            document['photo'] = {
+                'captured_at': photo.captured_at,
+                'content_type': 'image/jpeg',
+                'width': photo.width,
+                'height': photo.height,
+                'size_bytes': len(photo.jpeg),
+                'document_path': f'events/{alert["event_id"]}/photos/snapshot',
+            }
+            # Encode bytes for the local JSON outbox. Firestore receives raw bytes.
+            document['_queued_jpeg'] = b64encode(photo.jpeg).decode('ascii')
         payload = json.dumps(document, allow_nan=False)
         with self._lock:
             with self._db:
@@ -73,8 +86,18 @@ class FirestoreAlerts:
         document['detected_at'] = datetime.fromisoformat(document['detected_at'])
         document['stored_at'] = firestore.SERVER_TIMESTAMP
         reference = self._client.collection('events').document(document['event_id'])
+        queued_jpeg = document.pop('_queued_jpeg', None)
         try:
-            reference.create(document, retry=None, timeout=WRITE_TIMEOUT_SECONDS)
+            if queued_jpeg is None:
+                reference.create(document, retry=None, timeout=WRITE_TIMEOUT_SECONDS)
+            else:
+                photo = document['photo']
+                photo['captured_at'] = datetime.fromisoformat(photo['captured_at'])
+                photo_ref = reference.collection('photos').document('snapshot')
+                batch = self._client.batch()
+                batch.create(reference, document)
+                batch.create(photo_ref, {'jpeg': b64decode(queued_jpeg), 'content_type': 'image/jpeg'})
+                batch.commit(retry=None, timeout=WRITE_TIMEOUT_SECONDS)
         except Conflict:
             # A previous attempt sent this event, possibly before the Pi lost Wi-Fi.
             pass
