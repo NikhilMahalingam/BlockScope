@@ -162,6 +162,8 @@ python -u "$HOME/BlockScope/raspberry_pi/main.py" --audio-only --yamnet --audio-
 
 For both sources, replace `--audio-only` with `--no-camera --scent-model "$HOME/scent-model.json"`. Check the `events` collection in the Cloud Console after the first alert.
 
+Use the [React alert dashboard](../dashboard/README.md) to view and filter those alerts from your laptop.
+
 To test synthetic uploads, point `FIRESTORE_EMULATOR_HOST` at a running Firestore emulator, use its project ID in `--firestore-project`, and run with `--audio-only --mock-events --seconds 10`. Emulator uploads use a separate local queue. [Connect to the Firestore Emulator](https://firebase.google.com/docs/emulator-suite/connect_firestore)
 
 ## Code layout
