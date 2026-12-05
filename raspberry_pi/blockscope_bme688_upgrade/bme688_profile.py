@@ -55,25 +55,43 @@ def valid(row):
             and 0 <= row['humidity_pct'] <= 100)
 
 class ScanAssembler:
-    """Only emit complete, ordered, valid scans; reject gaps and duplicates."""
+    """Assemble one valid gas measurement per heater step, in order.
+
+    In parallel mode, meas_index advances on every TPHG sub-measurement,
+    including dummy gas slots. A dummy is not a failed gas measurement.
+    Track continuity across all new fields, not just gas-valid fields.
+    """
     def __init__(self):
         self.rows = []
         self.last_index = None
 
     def push(self, row):
-        # The Bosch API can return old buffer fields; ignore fields without NEW_DATA.
-        if not row['status'] & 0x80:
+        status = row['status']
+        if not status & 0x80:
             return None
         idx = row['meas_index']
-        if self.last_index is not None and idx == self.last_index:
-            return None
-        if self.last_index is not None and (idx - self.last_index) % 256 != 1:
-            self.rows = []
+        if self.last_index is not None:
+            delta = (idx - self.last_index) % 256
+            if delta == 0:
+                return None
+            if delta != 1:
+                # Conservative: a missed field might have been a real gas sample.
+                self.rows = []
         self.last_index = idx
-        if not valid(row):
+        step = row['step']
+        if not 0 <= step < 10:
             self.rows = []
             return None
-        step = row['step']
+        if self.rows and step != len(self.rows):
+            # A step was skipped, duplicated, or a new cycle started.
+            self.rows = []
+        if not status & 0x20:
+            # Expected intermediate TPHG field; resistance is not fresh.
+            return None
+        if not valid(row):
+            # Gas-valid but unstable heater or invalid numerical data.
+            self.rows = []
+            return None
         if step == 0:
             self.rows = [row]
         elif self.rows and step == len(self.rows):
