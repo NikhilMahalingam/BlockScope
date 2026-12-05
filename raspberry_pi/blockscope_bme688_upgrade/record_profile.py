@@ -83,7 +83,7 @@ def mock_scans(seconds):
             yield scan, {'nh3':{'rs_over_rl':4.,'voltage_v':.66},'mq135':{'rs_over_rl':5.,'voltage_v':.833}}
         time.sleep(.01)
 
-def hardware_scans(seconds, no_oled):
+def hardware_scans(seconds, no_oled, debug=False):
     import board
     import config as c
     from adafruit_ads1x15.ads1115 import ADS1115
@@ -110,15 +110,45 @@ def hardware_scans(seconds, no_oled):
         sensor=BME688Profile(c.BME_ADDRESS); stack.callback(sensor.close)
         assembler=ScanAssembler(); start=time.monotonic(); next_analog=next_display=start
         analog={}; last_bme={}; last_good=start
+        seen = set()
+        polls = fields = valid_fields = complete = rejected_analog = 0
+        next_report = start + 5
         while time.monotonic()-start < seconds:
             now=time.monotonic()
             if now>=next_analog:
                 analog=read_analog(); next_analog=now+1
+            polls += 1
             for row in sensor.poll():
-                if valid(row): last_bme=row; last_good=now
+                fields += 1
+                good = valid(row)
+                if good: last_bme=row; last_good=now
+                # Log each recently unseen measurement, including invalid ones.
+                key = (row['meas_index'], row['step'])
+                if debug and key not in seen:
+                    if len(seen) >= 128: seen.clear()
+                    seen.add(key)
+                    status = row['status']
+                    print(f"BME step={row['step']} index={row['meas_index']} status=0x{status:02X} "
+                          f"new={bool(status & 0x80)} gas_valid={bool(status & 0x20)} "
+                          f"heater_stable={bool(status & 0x10)} R={row['gas_resistance_ohm']:.1f} "
+                          f"accepted={good}", flush=True)
+                    if good: valid_fields += 1
+                before = len(assembler.rows)
+                previous = assembler.last_index
                 scan=assembler.push(row)
-                if scan and all(analog.get(k,{}).get('rs_over_rl') is not None and analog[k]['rs_over_rl']>0 for k in ('nh3','mq135')):
-                    yield scan, analog.copy()
+                if debug and before and not scan and not assembler.rows:
+                    print(f"Partial scan dropped: previous_index={previous}, incoming_index={row['meas_index']}, step={row['step']}", flush=True)
+                if scan:
+                    complete += 1
+                    if all(analog.get(k,{}).get('rs_over_rl') is not None and analog[k]['rs_over_rl']>0 for k in ('nh3','mq135')):
+                        yield scan, analog.copy()
+                    else:
+                        rejected_analog += 1
+                        if debug: print(f"Complete BME scan rejected by analog validation: {analog}", flush=True)
+            if debug and now >= next_report:
+                print(f"DEBUG polls={polls} fields={fields} valid_unique={valid_fields} complete_bme={complete} analog_rejects={rejected_analog} "
+                      f"partial_steps={len(assembler.rows)} NH3={analog.get('nh3')} MQ={analog.get('mq135')}", flush=True)
+                next_report = now + 5
             if now-last_good>30: raise RuntimeError('No valid BME688 heater readings for 30 seconds; check wiring/profile.')
             if display and now>=next_display:
                 # Direct display makes it independent of old field names in Display.update.
@@ -142,6 +172,7 @@ def main():
     p.add_argument('--scans',type=int,default=10,help='Stable complete scans for calibration')
     p.add_argument('--label'); p.add_argument('--mock',action='store_true')
     p.add_argument('--no-oled',action='store_true'); p.add_argument('--raw-only',action='store_true')
+    p.add_argument('--debug',action='store_true',help='Print native step status, scan rejection and analog diagnostics')
     p.add_argument('--output',type=Path); p.add_argument('--calibration-file',type=Path)
     a=p.parse_args()
     if not math.isfinite(a.seconds) or a.seconds<=0 or a.scans<1: p.error('Positive duration and scan count required.')
@@ -152,7 +183,7 @@ def main():
     path=path.expanduser()
     try:
         ref=load_reference(path,a.mock) if a.mode=='sample' and not a.raw_only else None
-        generator=mock_scans(a.seconds) if a.mock else hardware_scans(a.seconds,a.no_oled)
+        generator=mock_scans(a.seconds) if a.mock else hardware_scans(a.seconds,a.no_oled,a.debug)
         with ExitStack() as stack:
             stack.callback(generator.close)
             if a.mode=='calibrate':
