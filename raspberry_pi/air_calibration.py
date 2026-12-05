@@ -1,22 +1,29 @@
-"""Session-local references for the three gas channels and local weather."""
+"""Gas-channel and weather references, with explicit persistent calibration."""
 import argparse
+import json
 import math
+import os
+import tempfile
 from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from socket import gethostname
 from statistics import median
+from uuid import uuid4
 
 import config as c
 
-
 GAS_KEYS = {'nh3': 'rs_over_rl', 'mq135': 'rs_over_rl', 'bme688': 'gas_resistance_ohm'}
 WEATHER = ('temperature_c', 'humidity_pct', 'pressure_hpa')
+DEFAULT_CALIBRATION_FILE = Path.home() / '.config' / 'blockscope' / 'air_calibration.json'
+SCHEMA_VERSION = 1
 
 
 def add_calibration_args(parser: argparse.ArgumentParser):
     parser.add_argument('--baseline-samples', type=int, default=c.BASELINE_SAMPLES,
                         help='Valid readings per startup window (default %(default)s)')
     parser.add_argument('--baseline-half-life', type=float, default=c.BASELINE_HALF_LIFE_S,
-                        help='Seconds to track half a background shift, 0 freezes the startup '
-                             'baseline')
+                        help='Seconds to track half a background shift, 0 freezes the startup baseline')
 
 
 def validate_calibration_args(parser, args):
@@ -26,29 +33,126 @@ def validate_calibration_args(parser, args):
         parser.error('--baseline-half-life must be finite and nonnegative')
 
 
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def valid(name, reading):
     gas = reading.get(GAS_KEYS[name])
-    if gas is None or not math.isfinite(gas) or gas <= 0:
+    if not _finite(gas) or gas <= 0:
         return False
     if name == 'bme688':
-        if any(reading.get(k) is None or not math.isfinite(reading[k]) for k in WEATHER):
+        if any(not _finite(reading.get(k)) for k in WEATHER):
             return False
         return 0 <= reading['humidity_pct'] <= 100 and reading['pressure_hpa'] > 0
     return True
 
 
+def _keys(name):
+    return (GAS_KEYS[name], *WEATHER) if name == 'bme688' else (GAS_KEYS[name],)
+
+
+def _check_references(references):
+    if not isinstance(references, dict) or set(references) != set(GAS_KEYS):
+        raise ValueError('Calibration must contain references for all three gas sensors.')
+    for name, row in references.items():
+        if not isinstance(row, dict) or set(row) != set(_keys(name)) or not valid(name, row):
+            raise ValueError(f'Invalid saved reference for {name}.')
+    return {name: dict(row) for name, row in references.items()}
+
+
+def save_calibration(path, references, *, samples, period_s, mock=False):
+    """Atomically replace the previous calibration only after a complete new one."""
+    references = _check_references(references)
+    if not isinstance(samples, int) or samples < 1 or not _finite(period_s) or period_s <= 0:
+        raise ValueError('Invalid calibration sampling settings.')
+    path = Path(path).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(schema_version=SCHEMA_VERSION, calibration_id=uuid4().hex,
+                   device_id=gethostname(), synthetic=bool(mock),
+                   calibrated_at=datetime.now(timezone.utc).isoformat(),
+                   baseline_samples=samples, period_s=period_s, references=references)
+    # Mock runs must not overwrite a real calibration, even with an explicit path.
+    if mock and path.exists():
+        with path.open(encoding='utf-8') as f:
+            previous = json.load(f)
+            if not isinstance(previous, dict) or previous.get('synthetic') is not True:
+                raise ValueError('Refusing to overwrite a real calibration with mock data.')
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix=f'.{path.name}.', delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(payload, f, indent=2, allow_nan=False)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return payload
+
+
+def load_calibration(path, *, mock=False):
+    path = Path(path).expanduser().resolve()
+    with path.open(encoding='utf-8') as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict) or payload.get('schema_version') != SCHEMA_VERSION:
+        raise ValueError('Unsupported calibration file format.')
+    if payload.get('device_id') != gethostname():
+        raise ValueError('Calibration belongs to a different device. Recalibrate on this device.')
+    if payload.get('synthetic') is not bool(mock):
+        raise ValueError('Mock and real calibrations cannot be mixed.')
+    for field in ('calibration_id', 'calibrated_at'):
+        if not isinstance(payload.get(field), str) or not payload[field]:
+            raise ValueError(f'Missing calibration metadata: {field}')
+    samples, period = payload.get('baseline_samples'), payload.get('period_s')
+    if type(samples) is not int or samples < 1 or not _finite(period) or period <= 0:
+        raise ValueError('Invalid calibration sampling metadata.')
+    payload['references'] = _check_references(payload.get('references'))
+    return payload
+
+
+def raw_status(readings):
+    """Validate raw readings without collecting or applying a reference."""
+    invalid = []
+    for name in GAS_KEYS:
+        row = readings[name]
+        if row.get('status') == 'read_error':
+            invalid.append(name)
+        elif valid(name, row):
+            row['status'] = 'ready'
+        else:
+            row['status'] = 'invalid_reading'
+            invalid.append(name)
+    return dict(state='disabled', sensors=invalid, half_life_s=None, calibration_id=None)
+
+
 class AirCalibration:
-    def __init__(self, samples, half_life_s, period_s):
+    def __init__(self, samples, half_life_s, period_s, *, collect_only=False):
         self.windows = {name: deque(maxlen=samples) for name in GAS_KEYS}
         self.references = {}
         self.half_life_s = half_life_s
         self.period_s = period_s
         self.last_tracking = None
+        self.collect_only = collect_only
+        self.calibration_id = None
+        self.calibrated_at = None
+
+    @classmethod
+    def from_saved(cls, payload, period_s):
+        # A loaded calibration is always frozen, never silently adapted.
+        obj = cls(1, 0., period_s)
+        obj.references = _check_references(payload['references'])
+        obj.calibration_id = payload['calibration_id']
+        obj.calibrated_at = payload['calibrated_at']
+        return obj
 
     def _collect(self, name, reading):
         window = self.windows[name]
         gas = GAS_KEYS[name]
-        keys = (gas, *WEATHER) if name == 'bme688' else (gas,)
+        keys = _keys(name)
         window.append({key: reading[key] for key in keys})
         if len(window) < window.maxlen:
             return
@@ -71,14 +175,22 @@ class AirCalibration:
             if row.get('status') == 'read_error' or not valid(name, row):
                 invalid.append(name)
                 self.windows[name].clear()
-            elif name not in self.references:
+                if self.collect_only:
+                    self.references.pop(name, None)
+                continue
+            # During explicit calibration, discard a candidate that has drifted
+            # before the other sensors have finished their startup windows.
+            if (self.collect_only and name in self.references and
+                    abs(row[key] / self.references[name][key] - 1) > c.BASELINE_HOLD_FRACTION):
+                self.references.pop(name)
+                self.windows[name].clear()
+            if name not in self.references:
                 self._collect(name, row)
                 if name not in self.references:
                     waiting.append(name)
             elif abs(row[key] / self.references[name][key] - 1) > c.BASELINE_HOLD_FRACTION:
                 excursions.append(name)
 
-        # Keep all references together during an excursion or a missing sample.
         if invalid:
             state, sensors = 'invalid_reading', invalid
         elif waiting:
@@ -91,7 +203,6 @@ class AirCalibration:
             state, sensors = 'tracking', []
 
         if state == 'tracking' and self.last_tracking is not None:
-            # Never give a single reading extra weight after a long outage.
             elapsed = min(self.period_s, max(0., now - self.last_tracking))
             weight = -math.expm1(-math.log(2) * elapsed / self.half_life_s)
             for name, reference in self.references.items():
@@ -116,4 +227,7 @@ class AirCalibration:
                     row['baseline_' + field] = reference.get(field)
                     row['delta_' + field] = row[field] - reference[field] if ready else None
 
-        return dict(state=state, sensors=sensors, half_life_s=self.half_life_s)
+        info = dict(state=state, sensors=sensors, half_life_s=self.half_life_s)
+        if self.calibration_id is not None:
+            info.update(calibration_id=self.calibration_id, calibrated_at=self.calibrated_at)
+        return info

@@ -14,7 +14,8 @@ from pathlib import Path
 
 import config as c
 import handlers as h
-from air_calibration import AirCalibration, add_calibration_args, validate_calibration_args
+from air_calibration import (AirCalibration, add_calibration_args, validate_calibration_args,
+                             DEFAULT_CALIBRATION_FILE, load_calibration, raw_status)
 from alert_camera import LatestFrame, camera_stream
 from drivers import Display, EnvironmentalSensor
 from scent_model import ScentModel, ScentTrigger
@@ -136,8 +137,12 @@ def start_audio(args, stop, failed, publish, *, alert_sink=None):
     return workers
 
 
-def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None, alert_sink=None):
-    calibration = AirCalibration(args.baseline_samples, args.baseline_half_life, args.period)
+def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None, alert_sink=None,
+                calibration=None, raw_only=False):
+    if raw_only and (calibration is not None or scent_model is not None):
+        raise ValueError('Raw-only acquisition cannot use calibration or a scent model.')
+    if calibration is None and not raw_only:
+        calibration = AirCalibration(args.baseline_samples, args.baseline_half_life, args.period)
     scent_trigger = ScentTrigger(scent_model) if scent_model is not None else None
     # An unbuffered MQ-135 output sees the divider in parallel with its load.
     mq_load = MQ135_RL
@@ -200,7 +205,7 @@ def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None
                     except Exception as exc:
                         log.exception('%s read failed', name)
                         readings[name] = dict(timestamp=timestamp(), status='read_error', error=str(exc))
-                calibration_info = calibration.update(readings, now)
+                calibration_info = (raw_status(readings) if raw_only else calibration.update(readings, now))
                 if calibration_info != previous_state:
                     sensors = ', '.join(calibration_info['sensors'])
                     log.info('Air calibration %s%s', calibration_info['state'],
@@ -210,7 +215,8 @@ def acquisition(stop, args, get_audio, *, record_snapshot=None, scent_model=None
                     reading = readings[name]
                     if reading['status'] == 'read_error':
                         continue
-                    safe_call(f'{name} handler', handle, dict(reading))
+                    if record_snapshot is None:
+                        safe_call(f'{name} handler', handle, dict(reading))
                     if cloud is not None and reading['status'] != 'invalid_reading':
                         safe_call(f'queue {name} telemetry', getattr(cloud, f'send_{name}'), dict(reading))
                 snapshot = dict(type='environmental_snapshot', timestamp=timestamp(),
@@ -268,6 +274,8 @@ def main():
     parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
     add_calibration_args(parser)
+    parser.add_argument('--calibration-file', type=Path, help='Saved air reference JSON (default: ~/.config/blockscope/air_calibration.json; separate mock file with --mock)')
+    parser.add_argument('--session-calibration', action='store_true', help='Opt into legacy startup/adaptive calibration instead of loading saved references')
     parser.add_argument('--cloud', action='store_true', help='Queue environmental data to server_client')
     parser.add_argument('--firestore-project', help='Store alerts in this Firestore project')
     parser.add_argument('--device-id', default=gethostname(), help='Device identifier stored with Firestore alerts')
@@ -313,6 +321,16 @@ def main():
             parser.error(f'Could not load scent model: {exc}')
         if args.period != scent_model.period_s:
             parser.error(f'Use --period {scent_model.period_s:g} to match the scent model recordings')
+
+    calibration = None
+    if not args.audio_only and not args.session_calibration:
+        calibration_path = args.calibration_file or DEFAULT_CALIBRATION_FILE
+        if args.mock and args.calibration_file is None:
+            calibration_path = calibration_path.with_name('air_calibration.mock.json')
+        try:
+            calibration = AirCalibration.from_saved(load_calibration(calibration_path, mock=args.mock), args.period)
+        except (OSError, ValueError) as exc:
+            parser.error(f'Cannot load air calibration: {exc}. Run record_air.py calibrate first, or explicitly use --session-calibration.')
 
     firestore_alerts = alert_sink = None
     latest_frame = LatestFrame() if args.alert_photos else None
@@ -379,7 +397,8 @@ def main():
         if args.audio_only:
             audio_stop.wait()
         else:
-            acquisition(stop, args, get_audio, scent_model=scent_model, alert_sink=alert_sink)
+            acquisition(stop, args, get_audio, scent_model=scent_model, alert_sink=alert_sink,
+                        calibration=calibration)
     except KeyboardInterrupt:
         log.info('Stopping')
     finally:
