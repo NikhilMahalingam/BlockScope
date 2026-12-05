@@ -1,10 +1,11 @@
-"""Calibrate BlockScope independently, or record labeled environmental data."""
+"""BlockScope air recorder: native BME688 profiling by default; --legacy for fixed-temperature mode."""
 import argparse
 import json
 import logging
 import math
 import re
 import threading
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +47,7 @@ def _settings(mock, period, no_oled=False):
 def calibrate_air(*, seconds=300, period=c.GAS_PERIOD,
                   baseline_samples=c.BASELINE_SAMPLES, calibration_file=None, mock=False,
                   no_oled=False):
-    """Collect stable reference readings; save only on complete success."""
+    """Legacy API: collect stable fixed-temperature reference readings."""
     _validate_run(seconds, period)
     if not isinstance(baseline_samples, int) or baseline_samples < 1:
         raise ValueError('Baseline samples must be a positive integer.')
@@ -86,7 +87,7 @@ def record_air_session(label: str, *, seconds: float = 300, period: float = c.GA
                        output: str | Path | None = None, calibration_file=None,
                        raw_only: bool = False, mock: bool = False,
                        no_oled: bool = False) -> Recording:
-    """Label every snapshot immediately; never establish or update a baseline."""
+    """Legacy API: record fixed-temperature snapshots without recalibration."""
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', label) or label == 'unknown':
         raise ValueError('Label must use lowercase letters, numbers, underscores or hyphens. Unknown is reserved.')
     _validate_run(seconds, period)
@@ -152,8 +153,8 @@ def _common(parser):
                         help='Disable live OLED readings (enabled by default on hardware)')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def legacy_main():
+    parser = argparse.ArgumentParser(description="Legacy fixed-temperature air recording (separate calibration and dataset).")
     modes = parser.add_subparsers(dest='mode', required=True)
     calibrate = modes.add_parser('calibrate', help='Measure reference air and replace saved calibration')
     _common(calibrate)
@@ -184,6 +185,54 @@ def main():
         logging.warning('The recording contains no labeled snapshots with all gas sensors ready.')
         return 1
     return 0
+
+
+def main(argv=None):
+    """Single CLI entry point. Reuse the tested profile recorder, not both sensors' drivers."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    legacy = '--legacy' in args
+    if legacy:
+        args.remove('--legacy')
+    # Allow both `sample --label ...` and the original `--label ...` shorthand.
+    if (args and args[0] not in ('sample', 'calibrate') and
+            any(arg == '--label' or arg.startswith('--label=') for arg in args)):
+        args.insert(0, 'sample')
+    if not args:
+        args = ['--help']
+    previous_argv = sys.argv
+    sys.argv = [str(Path(__file__).resolve()), *args]
+    try:
+        if legacy:
+            return legacy_main()
+        if any(arg.split('=', 1)[0] in ('--period', '--baseline-samples') for arg in args):
+            print('Profile mode uses complete heater cycles; use --scans for calibration. '
+                  'Use --legacy if you need --period or --baseline-samples.', file=sys.stderr)
+            return 2
+        profile_dir = Path(__file__).resolve().parent / 'blockscope_bme688_upgrade'
+        if not (profile_dir / 'record_profile.py').is_file():
+            print(f'Missing {profile_dir / "record_profile.py"}. Install the BME688 upgrade, '
+                  'or run with --legacy for fixed-temperature recording.', file=sys.stderr)
+            return 1
+        # Python resolves both the upgrade modules and the parent config/drivers
+        # automatically, even when PYTHONPATH is not set.
+        sys.path.insert(0, str(profile_dir))
+        try:
+            import record_profile
+            if not hasattr(record_profile, 'WarmupGate'):
+                print('Update blockscope_bme688_upgrade/record_profile.py to the warmup version.',
+                      file=sys.stderr)
+                return 1
+            if '-h' in args or '--help' in args:
+                print('Default: BME688 full heater profile. Add --legacy for the old fixed-temperature mode.\n'
+                      'Sampling shorthand: record_air.py --label normal --seconds 300.\n', flush=True)
+            return record_profile.main()
+        except (ImportError, OSError) as exc:
+            print(f'Cannot load the BME688 upgrade: {exc}', file=sys.stderr)
+            return 1
+        finally:
+            sys.path.remove(str(profile_dir))
+    finally:
+        sys.argv = previous_argv
 
 
 if __name__ == '__main__':
