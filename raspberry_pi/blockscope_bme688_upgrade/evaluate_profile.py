@@ -10,22 +10,27 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from bme688_profile import PROFILE
+from record_profile import ANALOG_AGGREGATION
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('directory',type=Path)
     args=p.parse_args()
-    X=[]; y=[]; groups=[]; session_labels={}
+    X=[]; y=[]; groups=[]; session_labels={}; skipped_legacy=0
     for path in sorted(args.directory.expanduser().glob('*.jsonl')):
         with path.open() as f:
             for line in f:
                 r=json.loads(line)
                 if r.get('synthetic') or r.get('type')!='bme688_profile_scan' or r.get('profile')!=PROFILE or r.get('features') is None: continue
+                if r.get('analog_aggregation') != ANALOG_AGGREGATION:
+                    skipped_legacy += 1
+                    continue
                 v=r['features']; label=r['label']; group=r['session_id']
                 if len(v)!=15 or not np.isfinite(v).all(): continue
                 if group in session_labels and session_labels[group]!=label: raise ValueError('Session has multiple labels.')
                 session_labels[group]=label
                 X.append(v); y.append(label); groups.append(group)
+    print(f'Skipped {skipped_legacy} calibrated rows with older analog aggregation.')
     counts=defaultdict(int)
     for label in session_labels.values(): counts[label]+=1
     if len(counts)<2 or min(counts.values())<2: p.error('Need at least two independent calibrated sessions per class; five or more recommended.')

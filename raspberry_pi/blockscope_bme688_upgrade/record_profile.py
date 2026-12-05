@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 from socket import gethostname
-from statistics import median
+from statistics import median, fmean, pstdev, pvariance
 import tempfile
 import time
 from uuid import uuid4
@@ -19,6 +19,80 @@ from bme688_profile import BME688Profile, ScanAssembler, PROFILE, valid
 ROOT = Path.home() / '.config' / 'blockscope'
 DATA = Path.home() / 'blockscope-profile-recordings'
 WEATHER = ('temperature_c', 'humidity_pct', 'pressure_hpa')
+ANALOG_HZ = 5.0
+ANALOG_AGGREGATION = 'cycle-median-5hz-v1'
+ANALOG_KEYS = ('nh3', 'mq135')
+MIN_ANALOG_SAMPLES = 3
+
+
+def analog_valid(reading):
+    return all(isinstance(reading.get(k), (int, float)) and
+               math.isfinite(reading[k]) and reading[k] > 0
+               for k in ('voltage_v', 'rs_over_rl'))
+
+
+def field_stats(points):
+    # points: (monotonic offset in seconds, value); population statistics.
+    times, values = zip(*points)
+    mt, mv = fmean(times), fmean(values)
+    denom = sum((t-mt)**2 for t in times)
+    return dict(mean=mv, median=median(values), stddev=pstdev(values),
+                variance=pvariance(values), min=min(values), max=max(values),
+                slope_per_s=(sum((t-mt)*(v-mv) for t,v in points)/denom if denom else None))
+
+
+class AnalogWindow:
+    """Collect readings only inside one host-observed heater cycle."""
+    def __init__(self):
+        self.start = None
+        self.samples = []
+        self.last_index = None
+        self.last_step = None
+
+    def clear(self):
+        self.start = None
+        self.samples = []
+
+    def observe(self, row, now, ready):
+        if not row['status'] & 0x80:
+            return
+        idx, step = row['meas_index'], row['step']
+        delta = None if self.last_index is None else (idx-self.last_index)%256
+        if delta == 0:
+            return
+        if delta != 1:
+            self.clear()
+        if step == 0 and self.last_step != 0:
+            self.clear()
+            # Require an observed cycle boundary, not a mid-step startup.
+            if ready and self.last_step == 9 and delta == 1:
+                self.start = now
+        self.last_index, self.last_step = idx, step
+
+    def add(self, readings, now):
+        if self.start is not None:
+            self.samples.append((now-self.start, readings))
+
+    def finish(self, now):
+        if self.start is None:
+            return None
+        duration = now-self.start
+        samples = self.samples
+        self.clear()
+        result = {}
+        for name in ANALOG_KEYS:
+            good = [(t, r[name]) for t,r in samples if analog_valid(r.get(name, {}))]
+            if len(good) < MIN_ANALOG_SAMPLES:
+                return None
+            stats = {k:field_stats([(t,r[k]) for t,r in good])
+                     for k in ('voltage_v','rs_over_rl')}
+            result[name] = dict(voltage_v=stats['voltage_v']['median'],
+                                rs_over_rl=stats['rs_over_rl']['median'],
+                                valid_samples=len(good), attempted_samples=len(samples),
+                                window_s=duration, statistics=stats,
+                                samples=[dict(r, offset_s=t) for t,r in good])
+        return result
+
 
 def stamp():
     return datetime.now(timezone.utc).isoformat()
@@ -43,7 +117,7 @@ def stable(rows):
     return True
 
 def write_reference(path, rows, mock):
-    ref = dict(schema_version=1, profile=PROFILE, device_id=gethostname(), synthetic=mock,
+    ref = dict(schema_version=2, analog_aggregation=ANALOG_AGGREGATION, analog_target_hz=ANALOG_HZ, profile=PROFILE, device_id=gethostname(), synthetic=mock,
                calibration_id=uuid4().hex, calibrated_at=stamp(), scans=len(rows),
                reference=[median(col) for col in zip(*rows)])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,7 +136,9 @@ def write_reference(path, rows, mock):
 
 def load_reference(path, mock):
     data=json.loads(path.read_text())
-    if (data.get('schema_version') != 1 or data.get('profile') != PROFILE or
+    if data.get('schema_version') != 2 or data.get('analog_aggregation') != ANALOG_AGGREGATION:
+        raise ValueError('Calibration uses older analog features. Recalibrate with the updated recorder.')
+    if (data.get('analog_target_hz') != ANALOG_HZ or data.get('profile') != PROFILE or
             data.get('device_id') != gethostname() or data.get('synthetic') is not mock):
         raise ValueError('Calibration does not match this device, profile, or mock mode.')
     r=data['reference']
@@ -102,13 +178,21 @@ class WarmupGate:
 
 def mock_scans(seconds, warmup_seconds=0):
     idx=0; assembler=ScanAssembler(); gate=WarmupGate(seconds, warmup_seconds)
+    window=AnalogWindow()
     while time.monotonic() < gate.deadline:
+        was_ready=gate.ready
         ready=gate.update(time.monotonic(), assembler)
-        step=idx%10
+        if ready and not was_ready: window.clear()
+        step=idx%10; simulated_now=idx/ANALOG_HZ
         row=dict(step=step,meas_index=idx%256,status=0xB0,temperature_c=22.,humidity_pct=40.,pressure_hpa=1015.,gas_resistance_ohm=20000.+step*1000,received_at=stamp())
+        window.observe(row, simulated_now, ready)
         scan=assembler.push(row); idx+=1
-        if scan and ready:
-            yield scan, {'nh3':{'rs_over_rl':4.,'voltage_v':.66},'mq135':{'rs_over_rl':5.,'voltage_v':.833}}
+        if scan:
+            aggregated=window.finish(simulated_now)
+            if ready and aggregated: yield scan, aggregated
+        else:
+            window.add({'nh3':{'rs_over_rl':4.,'voltage_v':.66,'timestamp':stamp()},
+                        'mq135':{'rs_over_rl':5.,'voltage_v':.833,'timestamp':stamp()}}, simulated_now)
         time.sleep(.01)
 
 def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
@@ -127,8 +211,11 @@ def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
         def read_analog():
             result={}
             for k,ch in channels.items():
-                raw=int(ch.value); v=float(ch.convert_to_voltage(raw))
-                result[k]=gas_reading(raw,v,NH3_VCC if k=='nh3' else MQ135_VCC,1. if k=='nh3' else MQ_DIVIDER,NH3_RL if k=='nh3' else load)
+                try:
+                    raw=int(ch.value); v=float(ch.convert_to_voltage(raw))
+                    result[k]=gas_reading(raw,v,NH3_VCC if k=='nh3' else MQ135_VCC,1. if k=='nh3' else MQ_DIVIDER,NH3_RL if k=='nh3' else load)
+                except (OSError, RuntimeError) as exc:
+                    result[k]=dict(timestamp=stamp(), status='read_error', error=str(exc))
             return result
         display=None
         if not no_oled:
@@ -137,6 +224,7 @@ def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
             except Exception as e: print(f'OLED unavailable: {e}',flush=True)
         sensor=BME688Profile(c.BME_ADDRESS); stack.callback(sensor.close)
         assembler=ScanAssembler(); gate=WarmupGate(seconds, warmup_seconds)
+        window=AnalogWindow()
         start=gate.start; next_analog=next_display=start
         analog={}; last_bme={}; last_good=start
         seen = set()
@@ -144,9 +232,9 @@ def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
         next_report = start + 5
         while time.monotonic() < gate.deadline:
             now=time.monotonic()
+            was_ready=gate.ready
             ready=gate.update(now, assembler)
-            if now>=next_analog:
-                analog=read_analog(); next_analog=now+1
+            if ready and not was_ready: window.clear()
             polls += 1
             for row in sensor.poll():
                 fields += 1
@@ -165,20 +253,27 @@ def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
                     if good: valid_fields += 1
                 before = len(assembler.rows)
                 previous = assembler.last_index
+                window.observe(row, time.monotonic(), ready)
                 scan=assembler.push(row)
                 if debug and before and not scan and not assembler.rows:
                     print(f"Partial scan dropped: previous_index={previous}, incoming_index={row['meas_index']}, step={row['step']}", flush=True)
                 if scan:
                     complete += 1
-                    if all(analog.get(k,{}).get('rs_over_rl') is not None and analog[k]['rs_over_rl']>0 for k in ('nh3','mq135')):
-                        if ready:
-                            yield scan, analog.copy()
-                    else:
+                    aggregated=window.finish(time.monotonic())
+                    if ready and aggregated is not None:
+                        yield scan, aggregated
+                    elif ready:
                         rejected_analog += 1
-                        if debug: print(f"Complete BME scan rejected by analog validation: {analog}", flush=True)
+                        if debug: print('Complete BME scan rejected: no full analog window or too few valid samples.', flush=True)
+            # Poll the BME first; do not catch up with bursts of ADC reads.
+            now=time.monotonic()
+            if now>=next_analog:
+                next_analog=now+1/ANALOG_HZ
+                analog=read_analog()
+                window.add(analog, time.monotonic())
             if debug and now >= next_report:
                 print(f"DEBUG polls={polls} fields={fields} valid_unique={valid_fields} complete_bme={complete} analog_rejects={rejected_analog} "
-                      f"partial_steps={len(assembler.rows)} NH3={analog.get('nh3')} MQ={analog.get('mq135')}", flush=True)
+                      f"partial_steps={len(assembler.rows)} analog_window_samples={len(window.samples)} NH3={analog.get('nh3')} MQ={analog.get('mq135')}", flush=True)
                 next_report = now + 5
             if now-last_good>30: raise RuntimeError('No valid BME688 heater readings for 30 seconds; check wiring/profile.')
             if display and now>=next_display:
@@ -245,9 +340,9 @@ def main():
             try:
                 for scan,analog in generator:
                     v=vector(scan,analog); n+=1
-                    row=dict(type='bme688_profile_scan',timestamp=stamp(),session_id=sid,scan_number=n,warmup_s=a.warmup_seconds,device_id=gethostname(),synthetic=a.mock,label=a.label,profile=PROFILE,steps=scan,analog=analog,raw_vector=v,calibration_id=ref['calibration_id'] if ref else None,features=features(v,ref['reference']) if ref else None)
+                    row=dict(type='bme688_profile_scan',schema_version=2,analog_aggregation=ANALOG_AGGREGATION,analog_target_hz=ANALOG_HZ,timestamp=stamp(),session_id=sid,scan_number=n,warmup_s=a.warmup_seconds,device_id=gethostname(),synthetic=a.mock,label=a.label,profile=PROFILE,steps=scan,analog=analog,raw_vector=v,calibration_id=ref['calibration_id'] if ref else None,features=features(v,ref['reference']) if ref else None)
                     f.write(json.dumps(row,allow_nan=False)+'\n')
-                    print(f'Scan {n}: '+', '.join(f'{x/1000:.1f}' for x in v[:10])+' kOhm',flush=True)
+                    print(f'Scan {n}: '+', '.join(f'{x/1000:.1f}' for x in v[:10])+' kOhm; analog valid samples: '+str(analog['nh3']['valid_samples'])+'/'+str(analog['mq135']['valid_samples']),flush=True)
             except KeyboardInterrupt: pass
             print(f'Saved {n} complete scans to {output}',flush=True); return int(n==0)
     except KeyboardInterrupt:
