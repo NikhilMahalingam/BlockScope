@@ -72,7 +72,9 @@ app.patch('/api/tickets/:id', express.json({ limit: '2kb' }), async (request, re
     return response.sendStatus(400);
   }
   try {
-    return response.sendStatus(await feed.updateTicket(id, expected, status));
+    const result = await feed.updateTicket(id, expected, status);
+    if (typeof result === 'number') return response.sendStatus(result);
+    return response.status(result.code).json(result.ticket);
   } catch (error) {
     console.error('Ticket update:', error.message);
     return response.sendStatus(503);

@@ -21,7 +21,7 @@ test('the API only exposes the alert schema and serializes Firestore timestamps'
     source: 'acoustic', label: 'siren', device_id: 'pi_001', status: 'unverified', synthetic: false,
     sensor_id: 'pi_001:acoustic', location: 'West lab',
     evidence: { model: 'yamnet', model_score: .89 },
-    ticket_status: 'open', report: null, hasPhoto: false,
+    ticket_status: 'open', ticket_version: 0, report: null, hasPhoto: false,
   });
   const legacy = toAlert({ id: 'old-event', data: () => ({ device_id: 'pi_001' }) });
   assert.equal(legacy.sensor_id, null);
@@ -39,10 +39,13 @@ test('demo mode provides a separate, explicitly synthetic feed', async () => {
   const { id } = snapshot.alerts[0];
   let updates = 0;
   const unsubscribe = feed.subscribe(() => updates++);
-  assert.equal(await feed.updateTicket(id, 'open', 'in_review'), 204);
-  assert.equal(await feed.updateTicket(id, 'open', 'resolved'), 409);
-  assert.equal(feed.read().alerts[0].ticket_status, 'in_review');
-  assert.equal(updates, 1);
+  const reviewed = { id, ticket_status: 'in_review', ticket_version: 1 };
+  assert.deepEqual(await feed.updateTicket(id, 'open', 'in_review'), { code: 200, ticket: reviewed });
+  assert.deepEqual(await feed.updateTicket(id, 'open', 'resolved'), { code: 409, ticket: reviewed });
+  const resolved = { id, ticket_status: 'resolved', ticket_version: 2 };
+  assert.deepEqual(await feed.updateTicket(id, 'in_review', 'resolved'), { code: 200, ticket: resolved });
+  assert.equal(feed.read().alerts[0].ticket_status, 'resolved');
+  assert.equal(updates, 2);
   unsubscribe();
   await feed.close();
 });

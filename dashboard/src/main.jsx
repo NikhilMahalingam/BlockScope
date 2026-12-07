@@ -33,6 +33,7 @@ function useAlerts() {
   useEffect(() => {
     const controller = new AbortController();
     let inFlight = false;
+    let receivedLive = false;
     async function load(manual = false) {
       if (inFlight) return;
       inFlight = true;
@@ -44,7 +45,7 @@ function useAlerts() {
         if (!response.ok) throw new Error('Alert feed unavailable');
         const payload = await response.json();
         if (!controller.signal.aborted) {
-          setFeed(payload);
+          if (!receivedLive) setFeed(payload);
           setNetworkError(false);
         }
       } catch {
@@ -58,6 +59,7 @@ function useAlerts() {
     load(refreshCount > 0);
     const live = new EventSource('/api/alerts/live');
     live.onmessage = (event) => {
+      receivedLive = true;
       setFeed(JSON.parse(event.data));
       setNetworkError(false);
     };
@@ -109,20 +111,31 @@ function Status({ value }) {
   return <span className={`review-status ${state}`}><span />{title(value)}</span>;
 }
 
-function TicketReview({ item, reportsEnabled, demo, refresh }) {
+function TicketReview({ item, reportsEnabled, demo, onStatusSaved }) {
   const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState(null);
   const [error, setError] = useState('');
-  async function update(status) {
+  const [saved, setSaved] = useState(false);
+  const status = draft?.status ?? item.ticket_status;
+  async function update(event) {
+    event.preventDefault();
+    if (busy || !draft || status === item.ticket_status) return;
     setBusy(true);
     setError('');
+    setSaved(false);
     try {
       const response = await fetch(`/api/tickets/${encodeURIComponent(item.id)}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ expected: item.ticket_status, status }),
+        body: JSON.stringify({ expected: draft.expected, status }),
       });
-      if (response.status === 409) {
-        refresh();
-        setError('Another reviewer updated this ticket. Review its current status and try again.');
+      if (response.ok || response.status === 409) {
+        onStatusSaved(await response.json());
+        setDraft(null);
+        if (response.status === 409) {
+          setError('This ticket changed while you were editing. Review the current status and try again.');
+        } else {
+          setSaved(true);
+        }
       } else if (!response.ok) {
         setError('Could not save the ticket status. Try again.');
       }
@@ -134,12 +147,25 @@ function TicketReview({ item, reportsEnabled, demo, refresh }) {
   }
   return (
     <section className="evidence ticket-review" aria-label="Ticket review">
-      <label htmlFor="ticket-status">Ticket status</label>
-      <select id="ticket-status" value={item.ticket_status} disabled={busy}
-        onChange={(event) => update(event.target.value)}>
-        {Object.entries(ticketStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>
-      {error && <p role="alert">{error}</p>}
+      <form onSubmit={update}>
+        <label htmlFor="ticket-status">Ticket status</label>
+        <div className="status-controls">
+          <select id="ticket-status" value={status} disabled={busy}
+            onChange={(event) => {
+              setError('');
+              setSaved(false);
+              const next = event.target.value;
+              setDraft(next === item.ticket_status ? null : { status: next, expected: draft?.expected ?? item.ticket_status });
+            }}>
+            {Object.entries(ticketStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+          <button type="submit" className="refresh" disabled={busy || status === item.ticket_status}>
+            {busy ? 'Saving…' : 'Save status'}
+          </button>
+        </div>
+        {error && <p role="alert">{error}</p>}
+        {saved && <p role="status">Status saved.</p>}
+      </form>
       <h3><Icon name="note-pencil" /> {demo ? 'Sample report' : 'AI draft for staff review'}</h3>
       {item.report ? <dl>
         <div><dt>Summary</dt><dd>{item.report.summary}</dd></div>
@@ -162,57 +188,65 @@ function AlertPhoto({ item }) {
   </section>;
 }
 
-function AlertDetails({ item, panelRef, reportsEnabled, demo, refresh }) {
+function AlertDetails({ item, reportsEnabled, demo, onClose, onStatusSaved }) {
+  const dialog = useRef(null);
+  useEffect(() => {
+    dialog.current.showModal();
+  }, []);
   const type = sources[item?.source] ?? unknownSource;
   const detected = parseDate(item?.detected_at);
   const stored = parseDate(item?.stored_at);
   const evidence = item?.evidence ?? {};
   return (
-    <aside className="panel details" aria-label="Alert details" ref={panelRef}>
-      <div className="panel-heading details-heading">
-        <h2>Ticket details</h2>
-        <Icon name="info" />
-      </div>
-      {item ? (
-        <>
-          <div className="selected-alert">
-            <span className={`icon-box ${type.color}`}><Icon name={type.icon} /></span>
-            <div><h3>{title(item.label)}</h3><p>{type.singular} event</p></div>
-            <Status value={item.status} />
-          </div>
-          <dl className="metadata">
-            <div><dt><Icon name="cpu" /> Device</dt><dd>{item.device_id}</dd></div>
-            <div><dt><Icon name="broadcast" /> Sensor ID</dt><dd>{item.sensor_id ?? 'Not recorded'}</dd></div>
-            <div><dt><Icon name="map-pin" /> Location</dt><dd>{item.location ?? 'Not recorded'}</dd></div>
-            <div><dt><Icon name="clock" /> Detected</dt><dd>{detected ? `${dateFormat.format(detected)} · ${clockFormat.format(detected)}` : 'Unavailable'}</dd></div>
-            <div><dt><Icon name="cloud-check" /> Stored</dt><dd>{stored ? `${dateFormat.format(stored)} · ${clockFormat.format(stored)}` : 'Unavailable'}</dd></div>
-          </dl>
-          <TicketReview key={item.id} item={item} reportsEnabled={reportsEnabled} demo={demo} refresh={refresh} />
-          <AlertPhoto key={item.id} item={item} />
-          <div className="evidence">
-            <h3><Icon name="wave-sine" /> Model evidence</h3>
-            <dl>
-              {evidence.model && <div><dt>Model</dt><dd>{evidence.model === 'yamnet' ? 'YAMNet' : title(evidence.model)}</dd></div>}
-              {evidence.model_label && <div><dt>Model label</dt><dd>{evidence.model_label}</dd></div>}
-              {typeof evidence.model_score === 'number' && <div><dt>Model score</dt><dd className="score">{evidence.model_score.toFixed(2)}</dd></div>}
-              {typeof evidence.distance === 'number' && <div><dt>Model distance</dt><dd className="score">{evidence.distance.toFixed(2)}</dd></div>}
-              {typeof evidence.margin_gap === 'number' && <div><dt>Decision margin gap</dt><dd className="score">{evidence.margin_gap.toFixed(2)}</dd></div>}
-              {Object.entries(evidence.scores ?? {}).map(([label, score]) =>
-                <div key={label}><dt>{title(label)} score</dt><dd className="score">{score.toFixed(2)}</dd></div>)}
-              {evidence.trigger_sensor && <div><dt>Trigger sensor</dt><dd>{evidence.trigger_sensor.toUpperCase()}</dd></div>}
-              {evidence.window_samples && <div><dt>Window</dt><dd>{evidence.window_samples} samples</dd></div>}
-              {evidence.possible_subtype && <div><dt>Possible subtype</dt><dd>{evidence.possible_subtype}</dd></div>}
+    <dialog className="details" aria-labelledby="ticket-details-title" ref={dialog} onClose={onClose}>
+      <div className="details-content">
+        <div className="panel-heading details-heading">
+          <h2 id="ticket-details-title">Ticket details</h2>
+          <button type="button" className="refresh" autoFocus onClick={() => dialog.current.close()}>
+            <Icon name="arrow-left" /> Back to tickets
+          </button>
+        </div>
+        {item ? (
+          <>
+            <div className="selected-alert">
+              <span className={`icon-box ${type.color}`}><Icon name={type.icon} /></span>
+              <div><h3>{title(item.label)}</h3><p>{type.singular} event</p></div>
+              <Status value={item.status} />
+            </div>
+            <dl className="metadata">
+              <div><dt><Icon name="cpu" /> Device</dt><dd>{item.device_id}</dd></div>
+              <div><dt><Icon name="broadcast" /> Sensor ID</dt><dd>{item.sensor_id ?? 'Not recorded'}</dd></div>
+              <div><dt><Icon name="map-pin" /> Location</dt><dd>{item.location ?? 'Not recorded'}</dd></div>
+              <div><dt><Icon name="clock" /> Detected</dt><dd>{detected ? `${dateFormat.format(detected)} · ${clockFormat.format(detected)}` : 'Unavailable'}</dd></div>
+              <div><dt><Icon name="cloud-check" /> Stored</dt><dd>{stored ? `${dateFormat.format(stored)} · ${clockFormat.format(stored)}` : 'Unavailable'}</dd></div>
             </dl>
-            {Object.keys(evidence).length === 0 && <p>No model evidence recorded.</p>}
-          </div>
-          <div className="event-id"><span>EVENT ID</span><code title={item.id}>{item.id}</code></div>
-        </>
-      ) : <div className="detail-empty"><Icon name="selection" /><p>Select an alert to view its details.</p></div>}
-    </aside>
+            <TicketReview item={item} reportsEnabled={reportsEnabled} demo={demo} onStatusSaved={onStatusSaved} />
+            <AlertPhoto key={item.id} item={item} />
+            <div className="evidence">
+              <h3><Icon name="wave-sine" /> Model evidence</h3>
+              <dl>
+                {evidence.model && <div><dt>Model</dt><dd>{evidence.model === 'yamnet' ? 'YAMNet' : title(evidence.model)}</dd></div>}
+                {evidence.model_label && <div><dt>Model label</dt><dd>{evidence.model_label}</dd></div>}
+                {typeof evidence.model_score === 'number' && <div><dt>Model score</dt><dd className="score">{evidence.model_score.toFixed(2)}</dd></div>}
+                {typeof evidence.distance === 'number' && <div><dt>Model distance</dt><dd className="score">{evidence.distance.toFixed(2)}</dd></div>}
+                {typeof evidence.margin_gap === 'number' && <div><dt>Decision margin gap</dt><dd className="score">{evidence.margin_gap.toFixed(2)}</dd></div>}
+                {Object.entries(evidence.scores ?? {}).map(([label, score]) =>
+                  <div key={label}><dt>{title(label)} score</dt><dd className="score">{score.toFixed(2)}</dd></div>)}
+                {evidence.trigger_sensor && <div><dt>Trigger sensor</dt><dd>{evidence.trigger_sensor.toUpperCase()}</dd></div>}
+                {evidence.window_samples && <div><dt>Window</dt><dd>{evidence.window_samples} samples</dd></div>}
+                {evidence.possible_subtype && <div><dt>Possible subtype</dt><dd>{evidence.possible_subtype}</dd></div>}
+              </dl>
+              {Object.keys(evidence).length === 0 && <p>No model evidence recorded.</p>}
+            </div>
+            <div className="event-id"><span>EVENT ID</span><code title={item.id}>{item.id}</code></div>
+          </>
+        ) : <div className="empty"><p>This ticket is no longer in the recent feed.</p></div>}
+      </div>
+    </dialog>
   );
 }
 
-function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRange, status, onStatus, emptyMessage, total }) {
+function AlertFeed({ alerts, onSelect, search, onSearch, range, onRange, status, onStatus, emptyMessage, total }) {
   const heading = alerts.length === 1 ? '1 ticket' : `${alerts.length} tickets`;
   return (
     <section className="panel feed" aria-label="Alert feed">
@@ -224,8 +258,8 @@ function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRang
               value={search} onChange={(event) => onSearch(event.target.value)} />
           </label>
           <label className="range">
-            <select aria-label="Ticket status filter" value={status} onChange={(event) => onStatus(event.target.value)}>
-              <option value="all">All statuses</option>
+            <select id="ticket-queue-status" aria-label="Ticket status filter" value={status} onChange={(event) => onStatus(event.target.value)}>
+              <option value="active">Active tickets</option>
               {Object.entries(ticketStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <Icon name="caret-down" />
@@ -245,11 +279,10 @@ function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRang
             {alerts.map((item) => {
               const detected = parseDate(item.detected_at);
               const type = sources[item.source] ?? unknownSource;
-              const active = selected?.id === item.id;
               return (
-                <tr key={item.id} className={active ? 'selected' : ''} onClick={() => onSelect(item.id)}>
+                <tr key={item.id} onClick={() => onSelect(item.id)}>
                   <th scope="row">
-                    <button type="button" className="row-alert" aria-pressed={active}>
+                    <button type="button" className="row-alert" aria-haspopup="dialog">
                       <span className={`icon-box ${type.color}`}><Icon name={type.icon} /></span>
                       <span><strong>{title(item.label)}</strong><small>{type.singular}{item.synthetic ? ' · Demo' : ''}</small></span>
                     </button>
@@ -275,32 +308,36 @@ function App() {
   const [source, setSource] = useState('all');
   const [search, setSearch] = useState('');
   const [range, setRange] = useState('all');
-  const [status, setStatus] = useState('all');
+  const [status, setStatus] = useState('active');
   const [selection, setSelection] = useState(null);
-  const details = useRef(null);
-  function selectAlert(id) {
-    setSelection(id);
-    if (globalThis.matchMedia('(max-width: 1040px)').matches) {
-      details.current?.scrollIntoView({ block: 'nearest' });
-    }
+  const [savedTickets, setSavedTickets] = useState({});
+  function applySavedStatus(ticket) {
+    setSavedTickets((previous) => previous[ticket.id]?.ticket_version > ticket.ticket_version
+      ? previous : { ...previous, [ticket.id]: ticket });
   }
-  const rows = feed?.alerts ?? [];
+  const rows = useMemo(() => (feed?.alerts ?? []).map((item) => {
+    const saved = savedTickets[item.id];
+    return saved?.ticket_version > item.ticket_version ? { ...item, ...saved } : item;
+  }), [feed, savedTickets]);
+  const activeRows = rows.filter((item) => item.ticket_status !== 'resolved');
   const offline = networkError || feed?.state === 'error';
   const demo = feed?.mode === 'demo';
   const visible = useMemo(() => {
     const query = search.trim().toLowerCase();
     const cutoff = range === 'all' ? -Infinity : Date.now() - Number(range) * 86_400_000;
     return rows.filter((item) => (source === 'all' || item.source === source)
-      && (status === 'all' || item.ticket_status === status)
+      && (status === 'active' ? item.ticket_status !== 'resolved' : item.ticket_status === status)
       && (range === 'all' || Date.parse(item.detected_at) >= cutoff)
       && [item.label.replaceAll('_', ' '), item.device_id, item.sensor_id ?? '', item.location ?? '', item.status, item.id]
         .some((value) => value.toLowerCase().includes(query)));
   }, [rows, source, range, search, status]);
-  const selected = visible.find((item) => item.id === selection) ?? visible[0];
+  const selected = rows.find((item) => item.id === selection);
+  const queueTotal = status === 'resolved' ? rows.length - activeRows.length : activeRows.length;
   let empty = ['No alerts yet', 'Alerts from your devices will appear here once Firestore receives them.'];
   if (offline) empty = ['Alert feed unavailable', 'Check the dashboard server connection and try refreshing.'];
   else if (feed?.state !== 'ready') empty = ['Connecting to Firestore', 'Looking for recent alerts.'];
-  else if (source !== 'all' || search.trim() || range !== 'all' || status !== 'all') empty = ['No matching tickets', 'Try changing your filters.'];
+  else if (source !== 'all' || search.trim() || range !== 'all' || status !== 'active') empty = ['No matching tickets', 'Try changing your filters.'];
+  else if (rows.length) empty = ['No active tickets', 'View resolved tickets using the status filter.'];
 
   return (
     <div className="layout">
@@ -325,23 +362,27 @@ function App() {
           {feed?.hint ?? 'Check the server log and Google Cloud credentials.'}</div>}
         <section className="metrics" aria-label="Recent alert counts">
           {Object.entries(sources).map(([key, item]) => {
-            const total = key === 'all' ? rows.length : rows.filter((row) => row.source === key).length;
+            const total = key === 'all' ? activeRows.length : activeRows.filter((row) => row.source === key).length;
             const active = source === key;
             return <button type="button" key={key} className={`metric ${active ? 'metric-selected' : ''}`}
               aria-pressed={active} onClick={() => setSource(key)}>
               <span className={`icon-box ${item.color}`}><Icon name={key === 'all' ? 'bell' : item.icon} /></span>
-              <span className="metric-label">{key === 'all' ? 'Total alerts' : item.label}</span>
+              <span className="metric-label">{key === 'all' ? 'Active tickets' : item.label}</span>
               <strong>{feed?.updatedAt ? total : '–'}</strong>
               <small>{key === 'all' ? `Latest ${feed?.limit ?? 100} alerts` : key === 'acoustic' ? 'Microphone detections' : 'Air sensor detections'}</small>
             </button>;
           })}
         </section>
-        <div className="content-grid">
-          <AlertFeed alerts={visible} selected={selected} onSelect={selectAlert} search={search} onSearch={setSearch}
-            range={range} onRange={setRange} status={status} onStatus={setStatus}
-            emptyMessage={empty} total={rows.length} />
-          <AlertDetails item={selected} panelRef={details} reportsEnabled={feed?.reportsEnabled} demo={demo} refresh={refresh} />
-        </div>
+        <AlertFeed alerts={visible} onSelect={setSelection} search={search} onSearch={setSearch}
+          range={range} onRange={setRange} status={status} onStatus={setStatus}
+          emptyMessage={empty} total={queueTotal} />
+        {selection && <AlertDetails item={selected} reportsEnabled={feed?.reportsEnabled} demo={demo}
+          onClose={() => {
+            setSelection(null);
+            if (!visible.some((item) => item.id === selection)) {
+              document.getElementById('ticket-queue-status')?.focus();
+            }
+          }} onStatusSaved={applySavedStatus} />}
       </main>
     </div>
   );

@@ -38,6 +38,7 @@ export function toAlert(document) {
     synthetic: data.synthetic === true,
     evidence,
     ticket_status: ticketStatuses.includes(data.ticket_status) ? data.ticket_status : 'open',
+    ticket_version: Number.isSafeInteger(data.ticket_version) ? data.ticket_version : 0,
     report: readReport(data.report),
     hasPhoto: data.photo?.content_type === 'image/jpeg',
   };
@@ -56,7 +57,7 @@ export function createFeed({ projectId, demo, reportConfig }) {
     reportsEnabled: Boolean(reportConfig) && !demo, updatedAt: null, limit: LIMIT, alerts: [] };
   if (demo) {
     const alerts = demoAlerts().map((alert) => ({
-      ...alert, ticket_status: 'open',
+      ...alert, ticket_status: 'open', ticket_version: 0,
       report: alert.report ?? {
         summary: `The demo ${alert.source} classifier flagged ${alert.label.replaceAll('_', ' ')}.`,
         verification: 'Review the sensor evidence and confirm the source through normal site channels.',
@@ -69,10 +70,11 @@ export function createFeed({ projectId, demo, reportConfig }) {
       updateTicket: (id, expected, status) => {
         const ticket = alerts.find((alert) => alert.id === id);
         if (!ticket) return 404;
-        if (ticket.ticket_status !== expected) return 409;
+        if (ticket.ticket_status !== expected) return ticketResult(409, ticket);
         ticket.ticket_status = status;
+        ticket.ticket_version += 1;
         publish();
-        return 204;
+        return ticketResult(200, ticket);
       },
       close: async () => {},
     };
@@ -163,9 +165,15 @@ export function createFeed({ projectId, demo, reportConfig }) {
       const ref = events.doc(id);
       const doc = await transaction.get(ref);
       if (!doc.exists) return 404;
-      if (toAlert(doc).ticket_status !== expected) return 409;
-      transaction.update(ref, { ticket_status: status, ticket_updated_at: FieldValue.serverTimestamp() });
-      return 204;
+      const ticket = toAlert(doc);
+      if (ticket.ticket_status !== expected) return ticketResult(409, ticket);
+      ticket.ticket_status = status;
+      ticket.ticket_version += 1;
+      transaction.update(ref, {
+        ticket_status: status, ticket_version: ticket.ticket_version,
+        ticket_updated_at: FieldValue.serverTimestamp(),
+      });
+      return ticketResult(200, ticket);
     }),
     close: async () => {
       closed = true;
@@ -177,4 +185,8 @@ export function createFeed({ projectId, demo, reportConfig }) {
       await db.terminate();
     },
   };
+}
+
+function ticketResult(code, { id, ticket_status, ticket_version }) {
+  return { code, ticket: { id, ticket_status, ticket_version } };
 }
