@@ -1,3 +1,4 @@
 Adafruit-Blinka
+gpiod>=2.2.2,<3 ; sys_platform == "linux" and platform_machine == "aarch64"
 adafruit-circuitpython-ads1x15
 adafruit-circuitpython-ssd1306

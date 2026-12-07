@@ -271,6 +271,8 @@ def main():
     parser.add_argument('--alert-photos', action='store_true',
                         help='Save a JPEG with Firestore alerts, including in audio-only mode')
     parser.add_argument('--no-oled', action='store_true')
+    parser.add_argument('--no-live-data', action='store_true',
+                        help='Hide routine audio and air readings in the terminal. Warmup, events, and diagnostics still print.')
     parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
     add_calibration_args(parser)
@@ -325,6 +327,7 @@ def main():
     if args.location is not None and not 1 <= len(args.location) <= 256:
         parser.error('--location must contain 1 to 256 characters')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    h.show_live_data = not args.no_live_data
     if args.list_audio:
         import sounddevice as sd
         print(sd.query_devices())

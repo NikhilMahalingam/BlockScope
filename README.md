@@ -25,6 +25,8 @@ Look for the ADS1115 at `48` and the BME688 at `76` or `77`. If the BME688 appea
 
 Run the remaining commands from the checkout root with `.venv` active. Each new shell needs `source .venv/bin/activate`. Add `--no-oled` to the acquisition commands to skip OLED access.
 
+If you already use a Pi virtual environment, activate that environment by its actual path. Run `python -c "import sys; print(sys.prefix)"` to see which environment is active. If Blinka installs an updated `gpiod` during startup and asks you to restart Python, rerun the monitor in the same environment.
+
 For air-only operation, install just the root `requirements.txt` and use `--no-audio --no-camera` in step 5.
 
 ## 2. Calibrate once in normal air
@@ -72,6 +74,8 @@ python -u raspberry_pi/main.py --profile-model "$HOME/blockscope-profile-model.j
 ```
 
 Replace `1` with the USB microphone input index. Audio classification can start while the air sensors warm up. The air worker prints an environmental snapshot and prediction per complete heater cycle. Two consecutive cycles classified as the same configured alert scent open an event. Two consecutive cycles classified as normal or another non-alert scent clear the event. A different alert scent confirmed over two cycles replaces the active event. Both workers emit local alerts. Add `--firestore-project YOUR_PROJECT` after configuring credentials to store both alert types in Firestore.
+
+Add `--no-live-data` to hide the continuous audio and air readings in the terminal. Startup, warmup, event transitions, alerts, warnings, and errors still print.
 
 Press Ctrl+C to stop. A timed `main.py --seconds` run includes air warmup. The profile-only command `python raspberry_pi/record_air.py run --model "$HOME/blockscope-profile-model.json"` is also available for inspecting individual predictions. Treat predictions as experimental.
 

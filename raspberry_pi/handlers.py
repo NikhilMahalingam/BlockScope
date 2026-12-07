@@ -2,9 +2,12 @@ import json
 import threading
 
 _print_lock = threading.Lock()
+show_live_data = True
 
 
 def emit(record):
+    if not show_live_data and record.get('type') in ('audio_reading', 'environmental_snapshot'):
+        return
     with _print_lock:
         print(json.dumps(record, allow_nan=False), flush=True)
 
