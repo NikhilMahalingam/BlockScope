@@ -1,12 +1,10 @@
-# I2C communication
-Adafruit-Blinka
+# Shared gas sensor and OLED dependencies
+-r requirements-profile.txt
 
 # Environmental sensors
-adafruit-circuitpython-ads1x15
 adafruit-circuitpython-bme680
 
 # OLED display
-adafruit-circuitpython-ssd1306
 Pillow
 
 # Audio acquisition and signal processing

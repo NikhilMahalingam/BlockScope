@@ -9,6 +9,7 @@
     "demo": "node server/index.js --dev --demo",
     "build": "vite build",
     "start": "node server/index.js",
+    "check:firestore": "node server/check-firestore.js",
     "test": "node --test"
   },
   "dependencies": {
@@ -16,6 +17,7 @@
     "@google-cloud/firestore": "^8.0.0",
     "@phosphor-icons/web": "^2.1.0",
     "express": "^5.1.0",
+    "google-auth-library": "^10.5.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

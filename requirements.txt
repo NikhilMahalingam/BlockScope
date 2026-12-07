@@ -1,0 +1,2 @@
+-r raspberry_pi/requirements-profile.txt
+-r BlockScope_retrain/requirements-train.txt

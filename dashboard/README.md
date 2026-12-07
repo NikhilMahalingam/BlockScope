@@ -1,32 +1,68 @@
-# BlockScope alert dashboard
+# BlockScope incident tickets
 
-This React dashboard reads the latest 100 documents from `events` in the default Firestore database. Filter by sound or scent, search by label or device, and select an alert to inspect its timestamps, status and model evidence. The feed updates from a single Firestore listener on the server.
+Each alert in Firestore becomes an open ticket in the dashboard. The website streams new tickets, report drafts and status changes to connected browsers. Staff can move tickets between **Open**, **In review** and **Resolved**. The queue shows the latest 100 alerts by arrival time. Ticket status and report drafts are stored on the original event document.
 
-## Run with live events
+## Install Node.js on Windows
 
-Use Node.js 22.12 or later and install the Google Cloud CLI. Run these commands from the repository root.
+Use Node.js 22.12 or later. If PowerShell cannot find npm, install Node.js LTS and add its default installation directory to the current shell:
 
-```sh
-gcloud auth application-default login --project=block-scope
-cd dashboard
-npm ci
-npm run dev
+```powershell
+winget install --id OpenJS.NodeJS.LTS --exact --source winget
+$env:Path = "$env:ProgramFiles\nodejs;$env:Path"
+node --version
+npm.cmd --version
 ```
 
-Open `http://127.0.0.1:4173`. Sign in to Google Cloud using an account with access to read Firestore, such as **Cloud Datastore Viewer**. The dashboard uses `block-scope` by default. Set `FIRESTORE_PROJECT_ID` to use another project or `PORT` to change the local port.
+You can use `npm.cmd` for all npm commands below. Keeping this window open preserves any API key you already set for this session.
 
-Firestore credentials stay on the server. The dashboard has a read-only API and listens on loopback. Add authentication and access controls before adapting it for a shared deployment. A failed connection displays an error and keeps any alerts already loaded.
+## Preview without credentials
 
-## Preview with demo alerts
-
-From inside the dashboard directory, run `npm run demo`. Demo mode shows labeled synthetic alerts and has no Firestore connection.
-
-## Build and test
+Use Node.js 22.12 or later. From the repository root:
 
 ```sh
-npm test
+cd dashboard
+npm ci
+npm run demo
+```
+
+Open http://127.0.0.1:4173. Demo tickets contain sample reports. Status changes last until the demo server restarts.
+
+## Receive live alerts
+
+Use the [Pi setup](../README.md#store-alerts-in-firestore) to send alerts to Firestore. On the computer hosting the dashboard, install the Google Cloud CLI. Sign in with an identity that can read and update the event documents. Use the same project as the Pi.
+
+```sh
+gcloud auth application-default login
+cd dashboard
+npm ci
 npm run build
 npm start
 ```
 
-The build is served at the same local address and includes the live Firestore read API. See the [Pi setup guide](../raspberry_pi/README.md#store-alerts-in-firestore) for the event schema and writer setup.
+Open http://127.0.0.1:4173. The server uses the default Firestore database. Alerts appear as soon as the Firestore listener receives them, including when an AI draft is still pending. The Firestore listener reconnects after errors.
+
+If the listener exhausts its retries, run `npm run check:firestore` from the dashboard folder using the same environment as the server. It prints the target project, tests one read over HTTPS using the dashboard's Google credentials, then checks the live listener. If your Pi uses a different project, set `FIRESTORE_PROJECT_ID` to the value you pass to `main.py --firestore-project`.
+
+## Enable AI report drafts
+
+Use a dedicated BlockScope project in the OpenAI API platform. In [Data Controls](https://platform.openai.com/settings/organization/data-controls/visibility), open **Share inputs and outputs with OpenAI** and enable it for the BlockScope project only. Check for the complimentary daily token enrollment notice. Eligibility depends on the organization and model. OpenAI bills usage above the applicable quota at standard rates.
+
+Create an [API key](https://platform.openai.com/api-keys) in that same project. After completing the build and Firestore setup above, run this from the dashboard directory in PowerShell:
+
+```powershell
+$key = Read-Host "Paste your OpenAI API key" -AsSecureString
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', $key).Password
+Remove-Variable key
+npm start
+```
+
+The default model is `gpt-4.1-mini-2025-04-14`. Set `OPENAI_REPORT_MODEL` to override it. BlockScope sends the detection source, label, timestamp, and model evidence. The model drafts a summary, details for staff to verify, and an optional suggested response. Sensor detections are unverified, and staff decide what action to take. A single dashboard process handles reports one at a time and can draft reports for any of the latest 100 tickets missing one, including tickets already present at startup. Failed requests retry in the background.
+
+## Give staff access
+
+The server binds to loopback. For staff access, run the built site behind an HTTPS reverse proxy that requires staff authentication for every path, including the API and the event stream. Configure that proxy to preserve the public Host header, disable response buffering on `/api/alerts/live`, and keep streaming connections open. Set `DASHBOARD_ORIGIN` to the resulting public HTTPS origin, such as `https://blockscope.example.org`. Everyone authorized by that proxy can view and update tickets. For a private test, a staff member with SSH access can instead forward port 4173 from the dashboard host.
+
+```sh
+npm test
+npm run build
+```

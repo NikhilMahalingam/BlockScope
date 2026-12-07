@@ -274,12 +274,20 @@ def main():
     parser.add_argument('--seconds', type=float, default=0, help='0 runs continuously')
     parser.add_argument('--period', type=float, default=c.GAS_PERIOD)
     add_calibration_args(parser)
-    parser.add_argument('--calibration-file', type=Path, help='Saved air reference JSON (default: ~/.config/blockscope/air_calibration.json; separate mock file with --mock)')
+    parser.add_argument('--calibration-file', type=Path,
+                        help='Saved air reference JSON (default chosen for the selected model and mock mode)')
     parser.add_argument('--session-calibration', action='store_true', help='Opt into legacy startup/adaptive calibration instead of loading saved references')
     parser.add_argument('--cloud', action='store_true', help='Queue environmental data to server_client')
     parser.add_argument('--firestore-project', help='Store alerts in this Firestore project')
     parser.add_argument('--device-id', default=gethostname(), help='Device identifier stored with Firestore alerts')
-    parser.add_argument('--scent-model', type=Path, help='Local scent model JSON from train_scent.py')
+    parser.add_argument('--location', type=str.strip,
+                        help='Installation location to attach to alerts, e.g. "Engineering lab, west door"')
+    air_models = parser.add_mutually_exclusive_group()
+    air_models.add_argument('--scent-model', type=Path, help='Legacy fixed-heater scent model JSON')
+    air_models.add_argument('--profile-model', type=Path,
+                            help='Heater-profile model JSON from BlockScope_retrain/train_scent.py')
+    parser.add_argument('--profile-warmup-seconds', type=float,
+                        help='Heater-profile warmup time (default 180, or 0 with --mock)')
     audio_mode = parser.add_mutually_exclusive_group()
     audio_mode.add_argument('--audio-only', action='store_true',
                             help='Skip I2C sensors and OLED. Camera runs only with --alert-photos.')
@@ -297,8 +305,14 @@ def main():
         parser.error('seconds must be finite and nonnegative')
     if args.no_audio and (args.yamnet or args.mock_events or args.audio_device is not None):
         parser.error('--no-audio cannot be combined with a device or classifier')
-    if args.audio_only and args.scent_model is not None:
-        parser.error('--scent-model requires environmental sampling')
+    if args.audio_only and (args.scent_model is not None or args.profile_model is not None):
+        parser.error('Air models require environmental sampling')
+    if args.profile_model is not None and args.session_calibration:
+        parser.error('--profile-model requires a saved profile calibration')
+    if args.profile_warmup_seconds is not None and (
+            args.profile_model is None or not math.isfinite(args.profile_warmup_seconds)
+            or args.profile_warmup_seconds < 0):
+        parser.error('--profile-warmup-seconds requires --profile-model and a finite nonnegative value')
     if args.alert_photos and (args.no_camera or args.firestore_project is None):
         parser.error('--alert-photos requires --firestore-project and an enabled camera')
     camera_device = int(args.camera_device) if args.camera_device.isdecimal() else args.camera_device
@@ -308,6 +322,8 @@ def main():
         parser.error('--firestore-project must be a Google Cloud project ID')
     if not args.device_id.strip():
         parser.error('--device-id cannot be blank')
+    if args.location is not None and not 1 <= len(args.location) <= 256:
+        parser.error('--location must contain 1 to 256 characters')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.list_audio:
         import sounddevice as sd
@@ -322,15 +338,28 @@ def main():
         if args.period != scent_model.period_s:
             parser.error(f'Use --period {scent_model.period_s:g} to match the scent model recordings')
 
-    calibration = None
-    if not args.audio_only and not args.session_calibration:
+    calibration = profile_model = profile_reference = None
+    if args.profile_model is not None:
+        from blockscope_bme688_upgrade.record_profile import ROOT, load_model, load_reference
+        from profile_monitor import monitor_profile
+
+        reference_path = args.calibration_file or ROOT / (
+            'profile_calibration.mock.json' if args.mock else 'profile_calibration.json')
+        try:
+            profile_model = load_model(args.profile_model)
+            profile_reference = load_reference(reference_path.expanduser(), args.mock)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            parser.error(f'Cannot load profile model or calibration: {exc}')
+        if not args.mock and profile_reference['calibration_id'] not in profile_model.model.get('calibration_ids', []):
+            log.warning('This calibration was absent from training; validate predictions with fresh sessions.')
+    elif not args.audio_only and not args.session_calibration:
         calibration_path = args.calibration_file or DEFAULT_CALIBRATION_FILE
         if args.mock and args.calibration_file is None:
             calibration_path = calibration_path.with_name('air_calibration.mock.json')
         try:
             calibration = AirCalibration.from_saved(load_calibration(calibration_path, mock=args.mock), args.period)
         except (OSError, ValueError) as exc:
-            parser.error(f'Cannot load air calibration: {exc}. Run record_air.py calibrate first, or explicitly use --session-calibration.')
+            parser.error(f'Cannot load fixed-heater calibration: {exc}. Run record_air.py --legacy calibrate or use --session-calibration.')
 
     firestore_alerts = alert_sink = None
     latest_frame = LatestFrame() if args.alert_photos else None
@@ -349,7 +378,7 @@ def main():
     if args.firestore_project is not None:
         try:
             from firestore_alerts import FirestoreAlerts
-            firestore_alerts = FirestoreAlerts(args.firestore_project, args.device_id)
+            firestore_alerts = FirestoreAlerts(args.firestore_project, args.device_id, location=args.location)
             alert_sink = queue_alert
         except ImportError as exc:
             parser.error(f'Install google-cloud-firestore to enable Firestore: {exc}')
@@ -357,6 +386,7 @@ def main():
             parser.error(f'Could not initialize the Firestore queue: {exc}')
 
     stop, audio_stop, audio_failed = threading.Event(), threading.Event(), threading.Event()
+    air_failed = threading.Event()
     workers = []
     timer = None
     latest_audio = None
@@ -378,6 +408,19 @@ def main():
         if audio is not None and time.monotonic() - audio[0] <= c.AUDIO_STALE_SECONDS:
             return dict(audio[1])
 
+    def run_air():
+        try:
+            if profile_model is not None:
+                monitor_profile(stop, args, profile_model, profile_reference, get_audio, alert_sink)
+            else:
+                acquisition(stop, args, get_audio, scent_model=scent_model, alert_sink=alert_sink,
+                            calibration=calibration)
+        except Exception:
+            log.exception('Air monitoring failed')
+            air_failed.set()
+        finally:
+            stop_run()
+
     try:
         if not args.mock and not args.no_camera and (not args.audio_only or args.alert_photos):
             camera = threading.Thread(name='camera', target=camera_worker,
@@ -397,8 +440,10 @@ def main():
         if args.audio_only:
             audio_stop.wait()
         else:
-            acquisition(stop, args, get_audio, scent_model=scent_model, alert_sink=alert_sink,
-                        calibration=calibration)
+            air = threading.Thread(name='air-monitor', target=run_air, daemon=True)
+            air.start()
+            workers.append(air)
+            stop.wait()
     except KeyboardInterrupt:
         log.info('Stopping')
     finally:
@@ -411,7 +456,7 @@ def main():
                 log.warning('%s did not stop within 3 seconds', worker.name)
         if firestore_alerts is not None:
             firestore_alerts.close()
-    return int(args.audio_only and audio_failed.is_set())
+    return int(air_failed.is_set() or (args.audio_only and audio_failed.is_set()))
 
 
 if __name__ == '__main__':

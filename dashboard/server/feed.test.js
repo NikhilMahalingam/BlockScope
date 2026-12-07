@@ -11,6 +11,7 @@ test('the API only exposes the alert schema and serializes Firestore timestamps'
     source: 'acoustic',
     label: 'siren',
     device_id: 'pi_001',
+    sensor_id: 'pi_001:acoustic', location: 'West lab',
     status: 'unverified',
     evidence: { model_score: .89, model: 'yamnet', waveform: [1, 2], distance: null },
     private_field: 'not part of the alert schema',
@@ -18,8 +19,13 @@ test('the API only exposes the alert schema and serializes Firestore timestamps'
   assert.deepEqual(toAlert(doc), {
     id: 'event-1', detected_at: '2026-12-04T12:10:00.000Z', stored_at: '2026-12-04T12:10:00.000Z',
     source: 'acoustic', label: 'siren', device_id: 'pi_001', status: 'unverified', synthetic: false,
+    sensor_id: 'pi_001:acoustic', location: 'West lab',
     evidence: { model: 'yamnet', model_score: .89 },
+    ticket_status: 'open', report: null,
   });
+  const legacy = toAlert({ id: 'old-event', data: () => ({ device_id: 'pi_001' }) });
+  assert.equal(legacy.sensor_id, null);
+  assert.equal(legacy.location, null);
 });
 
 test('demo mode provides a separate, explicitly synthetic feed', async () => {
@@ -30,5 +36,13 @@ test('demo mode provides a separate, explicitly synthetic feed', async () => {
   assert.ok(snapshot.alerts.some((item) => item.source === 'scent'));
   assert.ok(snapshot.alerts.some((item) => item.source === 'acoustic'));
   assert.ok(snapshot.alerts.every((item) => item.synthetic));
+  const { id } = snapshot.alerts[0];
+  let updates = 0;
+  const unsubscribe = feed.subscribe(() => updates++);
+  assert.equal(await feed.updateTicket(id, 'open', 'in_review'), 204);
+  assert.equal(await feed.updateTicket(id, 'open', 'resolved'), 409);
+  assert.equal(feed.read().alerts[0].ticket_status, 'in_review');
+  assert.equal(updates, 1);
+  unsubscribe();
   await feed.close();
 });

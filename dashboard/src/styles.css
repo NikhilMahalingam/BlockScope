@@ -100,7 +100,7 @@ main { min-width: 0; width: 100%; max-width: 1580px; margin: 0 auto; padding: 41
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 19px 18px 16px; }
 .panel-heading h2 { font-size: 1.14rem; line-height: 1.2; letter-spacing: -.028em; font-weight: 850; }
 .panel-heading p { margin-top: 4px; font-size: .79rem; color: var(--quiet); white-space: nowrap; }
-.filters { display: flex; gap: 8px; align-items: stretch; min-width: 0; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; min-width: 0; }
 .search, .range {
   display: flex; align-items: center; position: relative; gap: 7px; height: 37px; padding: 0 9px;
   min-width: 0; border: 1px solid #dee5df; border-radius: 7px; color: #5c6c64; background: #fafbf9;
@@ -166,6 +166,11 @@ tbody th, tbody td { font-size: .82rem; text-align: left; font-weight: 720; }
 .evidence dl div:first-child { border-top: 0; }
 .evidence p { padding: 7px 0; font-size: .78rem; color: var(--quiet); }
 .evidence .score { color: #1d603c; font-weight: 850; font-variant-numeric: tabular-nums; }
+.ticket-review { margin-bottom: 12px; }
+.ticket-review label { font-size: .78rem; font-weight: 800; }
+.ticket-review select { width: 100%; margin: 5px 0 12px; padding: 7px; color: var(--ink); background: white; border: 1px solid #dee5df; border-radius: 6px; }
+.ticket-review dl div { display: block; }
+.ticket-review dd { line-height: 1.45; overflow-wrap: anywhere; }
 .event-id { display: flex; flex-direction: column; gap: 4px; padding: 14px 0 16px; }
 .event-id span { color: var(--quiet); font-size: .69rem; letter-spacing: .075em; font-weight: 850; }
 .event-id code { font-size: .75rem; color: #3f5446; overflow-wrap: anywhere; }

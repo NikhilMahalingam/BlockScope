@@ -10,11 +10,15 @@ from pathlib import Path
 import re
 from socket import gethostname
 from statistics import median, fmean, pstdev, pvariance
+import sys
 import tempfile
 import time
 from uuid import uuid4
 
-from bme688_profile import BME688Profile, ScanAssembler, PROFILE, valid
+if __package__:
+    from .bme688_profile import BME688Profile, ScanAssembler, PROFILE, valid
+else:
+    from bme688_profile import BME688Profile, ScanAssembler, PROFILE, valid
 
 ROOT = Path.home() / '.config' / 'blockscope'
 DATA = Path.home() / 'blockscope-profile-recordings'
@@ -176,10 +180,10 @@ class WarmupGate:
         return self.ready
 
 
-def mock_scans(seconds, warmup_seconds=0):
+def mock_scans(seconds, warmup_seconds=0, *, stop=None):
     idx=0; assembler=ScanAssembler(); gate=WarmupGate(seconds, warmup_seconds)
     window=AnalogWindow()
-    while time.monotonic() < gate.deadline:
+    while time.monotonic() < gate.deadline and (stop is None or not stop.is_set()):
         was_ready=gate.ready
         ready=gate.update(time.monotonic(), assembler)
         if ready and not was_ready: window.clear()
@@ -195,7 +199,7 @@ def mock_scans(seconds, warmup_seconds=0):
                         'mq135':{'rs_over_rl':5.,'voltage_v':.833,'timestamp':stamp()}}, simulated_now)
         time.sleep(.01)
 
-def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
+def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0, *, stop=None):
     import board
     import config as c
     from adafruit_ads1x15.ads1115 import ADS1115
@@ -230,7 +234,7 @@ def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
         seen = set()
         polls = fields = valid_fields = complete = rejected_analog = 0
         next_report = start + 5
-        while time.monotonic() < gate.deadline:
+        while time.monotonic() < gate.deadline and (stop is None or not stop.is_set()):
             now=time.monotonic()
             was_ready=gate.ready
             ready=gate.update(now, assembler)
@@ -295,10 +299,21 @@ def hardware_scans(seconds, no_oled, debug=False, warmup_seconds=0):
                 next_display=now+.5
             time.sleep(.05)
 
+def load_model(path):
+    model_dir = Path(__file__).resolve().parents[2] / 'BlockScope_retrain'
+    sys.path.insert(0, str(model_dir))
+    try:
+        from profile_scent_model import ProfileScentModel
+    finally:
+        sys.path.remove(str(model_dir))
+    return ProfileScentModel.load(path)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('mode',choices=['calibrate','sample'])
-    p.add_argument('--seconds',type=float,default=300,help='Acquisition duration after warmup (default 300; calibration stops early when stable)')
+    p.add_argument('mode',choices=['calibrate','sample','run'])
+    p.add_argument('--seconds',type=float,help='Duration after warmup (default 300 for calibration and sampling, continuous for run)')
+    p.add_argument('--model',type=Path,help='Profile model JSON for live inference in run mode')
     p.add_argument('--warmup-seconds',type=float,default=None,help='Discard initial heater scans for this duration (default 180 on hardware, 0 in mock mode)')
     p.add_argument('--scans',type=int,default=10,help='Stable complete scans for calibration')
     p.add_argument('--label'); p.add_argument('--mock',action='store_true')
@@ -310,18 +325,36 @@ def main():
         a.warmup_seconds = 0 if a.mock else 180
     if not math.isfinite(a.warmup_seconds) or a.warmup_seconds<0:
         p.error('Warmup duration must be finite and nonnegative.')
-    if not math.isfinite(a.seconds) or a.seconds<=0 or a.scans<1: p.error('Positive duration and scan count required.')
+    if a.seconds is not None and (not math.isfinite(a.seconds) or a.seconds <= 0):
+        p.error('Duration must be finite and positive.')
+    if a.scans < 1: p.error('Positive scan count required.')
+    if a.seconds is None:
+        a.seconds = math.inf if a.mode == 'run' else 300
     if a.mode=='sample' and (not a.label or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*',a.label) or a.label=='unknown'): p.error('Valid --label required.')
-    if a.mode=='calibrate' and (a.raw_only or a.output or a.label): p.error('Label, output and raw-only are sampling options.')
+    if a.mode!='sample' and (a.raw_only or a.output or a.label): p.error('Label, output and raw-only are sampling options.')
+    if (a.mode == 'run') != (a.model is not None):
+        p.error('Run mode requires --model; other modes do not accept it.')
     if a.raw_only and a.calibration_file: p.error('Raw-only cannot use a calibration file.')
     path=a.calibration_file or ROOT/('profile_calibration.mock.json' if a.mock else 'profile_calibration.json')
     path=path.expanduser()
     try:
-        ref=load_reference(path,a.mock) if a.mode=='sample' and not a.raw_only else None
+        model = load_model(a.model) if a.mode == 'run' else None
+        ref=load_reference(path,a.mock) if a.mode!='calibrate' and not a.raw_only else None
+        if model is not None and not a.mock and ref['calibration_id'] not in model.model.get('calibration_ids', []):
+            print('Warning: this calibration was absent from training; validate predictions with fresh sessions.', file=sys.stderr)
         generator=(mock_scans(a.seconds,a.warmup_seconds) if a.mock else
                    hardware_scans(a.seconds,a.no_oled,a.debug,a.warmup_seconds))
         with ExitStack() as stack:
             stack.callback(generator.close)
+            if model is not None:
+                count = 0
+                try:
+                    for count, (scan, analog) in enumerate(generator, 1):
+                        result = model.predict(features(vector(scan, analog), ref['reference']))
+                        print(json.dumps(dict(timestamp=stamp(), scan=count, **result), allow_nan=False), flush=True)
+                except KeyboardInterrupt:
+                    return 0
+                return int(count == 0)
             if a.mode=='calibrate':
                 rows=deque(maxlen=a.scans)
                 print(f'Calibrating {a.scans} complete stable heater scans in reference air after warmup (maximum {a.seconds:g}s after warmup).',flush=True)

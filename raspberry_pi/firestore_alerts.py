@@ -20,9 +20,10 @@ WRITE_TIMEOUT_SECONDS = 5
 
 
 class FirestoreAlerts:
-    def __init__(self, project, device_id, *, state_dir=None):
+    def __init__(self, project, device_id, *, location=None, state_dir=None):
         self.project = project
         self.device_id = device_id
+        self.location = location
         emulator_host = os.environ.get('FIRESTORE_EMULATOR_HOST')
         self.emulator = bool(emulator_host)
         state_dir = state_dir or Path.home() / '.local' / 'state' / 'blockscope'
@@ -54,6 +55,7 @@ class FirestoreAlerts:
             'schema_version': 1,
             'event_id': alert['event_id'],
             'device_id': self.device_id,
+            'sensor_id': f'{self.device_id}:{alert["source"]}',
             'source': alert['source'],
             'label': alert['label'],
             'detected_at': alert['timestamp'],
@@ -61,6 +63,8 @@ class FirestoreAlerts:
             'synthetic': alert['synthetic'],
             'evidence': evidence,
         }
+        if self.location is not None:
+            document['location'] = self.location
         if photo is not None and 0 < len(photo.jpeg) <= MAX_JPEG_BYTES:
             document['photo'] = {
                 'captured_at': photo.captured_at,

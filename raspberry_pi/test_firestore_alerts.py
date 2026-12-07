@@ -29,8 +29,8 @@ class FirestoreAlertTests(unittest.TestCase):
                           timestamp='2026-12-03T22:00:00+00:00', synthetic=False,
                           status='unverified')
 
-    def store(self):
-        return FirestoreAlerts('block-scope', 'pi_001', state_dir=self.state_dir)
+    def store(self, location=None):
+        return FirestoreAlerts('block-scope', 'pi_001', location=location, state_dir=self.state_dir)
 
     def pending_count(self, store):
         with closing(sqlite3.connect(store.path)) as db:
@@ -62,6 +62,8 @@ class FirestoreAlertTests(unittest.TestCase):
         document = already_sent.create.call_args.args[0]
         self.assertEqual(document['evidence'], {'model_score': .8})
         self.assertEqual(document['device_id'], 'pi_001')
+        self.assertEqual(document['sensor_id'], 'pi_001:acoustic')
+        self.assertNotIn('location', document)
         self.assertEqual(document['detected_at'].tzinfo, timezone.utc)
         self.assertIs(document['stored_at'], firestore.SERVER_TIMESTAMP)
 
@@ -88,6 +90,7 @@ class FirestoreAlertTests(unittest.TestCase):
         reference.create.assert_called_once()
         document = reference.create.call_args.args[0]
         self.assertEqual(document['source'], 'scent')
+        self.assertEqual(document['sensor_id'], 'pi_001:scent')
         self.assertTrue(document['synthetic'])
         self.assertEqual(self.pending_count(store), 0)
 
@@ -98,14 +101,14 @@ class FirestoreAlertTests(unittest.TestCase):
         make_client.side_effect = [offline, online]
         jpeg = b'\xff\xd8fixture\xff\xd9'
         photo = AlertPhoto(self.alert['timestamp'], 640, 480, jpeg)
-        store = self.store()
+        store = self.store('West lab')
         try:
             store.enqueue(self.alert, {}, photo=photo)
         finally:
             store.close()
         self.assertEqual(self.pending_count(store), 1)
 
-        resumed = self.store()
+        resumed = self.store('East lab')
         resumed.close()
         self.assertEqual(self.pending_count(resumed), 0)
         batch = online.batch.return_value
@@ -119,6 +122,8 @@ class FirestoreAlertTests(unittest.TestCase):
         ]
         self.assertIs(written_event, event_ref)
         self.assertIs(written_photo, photo_ref)
+        self.assertEqual(event['location'], 'West lab')
+        self.assertEqual(event['sensor_id'], 'pi_001:acoustic')
         self.assertEqual(event['photo']['document_path'], 'events/episode-1/photos/snapshot')
         self.assertEqual(event['photo']['captured_at'].tzinfo, timezone.utc)
         self.assertNotIn('_queued_jpeg', event)

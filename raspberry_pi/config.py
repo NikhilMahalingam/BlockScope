@@ -19,6 +19,7 @@ SCENT_RISE_SAMPLES = 3
 SCENT_CLEAR_PCT = 7.5
 SCENT_CLEAR_SAMPLES = 3
 CONCERNING_SCENTS = frozenset({'smoke', 'fuel', 'ammonia', 'trash'})
+PROFILE_ALERT_SCENTS = CONCERNING_SCENTS | {'garbage', 'cigarette'}
 BME_PERIOD = 2.0
 AUDIO_DEVICE = 1  # default input; override with --audio-device
 AUDIO_MODEL_RATE = 16000

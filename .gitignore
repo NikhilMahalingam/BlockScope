@@ -17,4 +17,5 @@ blockscope-recordings/
 
 # Credentials and environment
 .env
+winget install --id OpenJS.NodeJS.LTS --exact --source winget.env.*
 *service-account*.json

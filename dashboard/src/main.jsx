@@ -11,6 +11,7 @@ const sources = {
 };
 const unknownSource = { singular: 'Unknown source', icon: 'bell', color: 'green' };
 const ranges = { all: 'All time', 1: 'Last 24 hours', 7: 'Last 7 days', 30: 'Last 30 days' };
+const ticketStatuses = { open: 'Open', in_review: 'In review', resolved: 'Resolved' };
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 const clockFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const title = (value) => String(value).replaceAll('_', ' ').replace(/^./, (char) => char.toUpperCase());
@@ -46,7 +47,7 @@ function useAlerts() {
           setFeed(payload);
           setNetworkError(false);
         }
-      } catch (error) {
+      } catch {
         if (!controller.signal.aborted) setNetworkError(true);
       } finally {
         inFlight = false;
@@ -55,10 +56,15 @@ function useAlerts() {
     }
 
     load(refreshCount > 0);
-    const timer = setInterval(load, 5000);
+    const live = new EventSource('/api/alerts/live');
+    live.onmessage = (event) => {
+      setFeed(JSON.parse(event.data));
+      setNetworkError(false);
+    };
+    live.onerror = () => setNetworkError(true);
     return () => {
       controller.abort();
-      clearInterval(timer);
+      live.close();
     };
   }, [refreshCount]);
   return { feed, networkError, refreshing, refresh: () => setRefreshCount((n) => n + 1) };
@@ -78,7 +84,7 @@ function Sidebar({ source, onSource, feed, offline }) {
         <h2>MONITORING</h2>
         <nav aria-label="Alert sources">
           {Object.entries(sources).map(([key, item]) => (
-            <button key={key} className={source === key ? 'nav-item current' : 'nav-item'}
+            <button type="button" key={key} className={source === key ? 'nav-item current' : 'nav-item'}
               aria-pressed={source === key} onClick={() => onSource(key)}>
               <Icon name={item.icon} />{item.label}
             </button>
@@ -98,11 +104,54 @@ function Sidebar({ source, onSource, feed, offline }) {
 }
 
 function Status({ value }) {
-  const state = value === 'unverified' ? 'pending' : value === 'confirmed' ? 'confirmed' : 'neutral';
+  const state = ['unverified', 'in_review'].includes(value) ? 'pending'
+    : ['confirmed', 'resolved'].includes(value) ? 'confirmed' : 'neutral';
   return <span className={`review-status ${state}`}><span />{title(value)}</span>;
 }
 
-function AlertDetails({ item, panelRef }) {
+function TicketReview({ item, reportsEnabled, demo, refresh }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function update(status) {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`/api/tickets/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected: item.ticket_status, status }),
+      });
+      if (response.status === 409) {
+        refresh();
+        setError('Another reviewer updated this ticket. Review its current status and try again.');
+      } else if (!response.ok) {
+        setError('Could not save the ticket status. Try again.');
+      }
+    } catch {
+      setError('The server connection was interrupted. Refresh to check the ticket status.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="evidence ticket-review" aria-label="Ticket review">
+      <label htmlFor="ticket-status">Ticket status</label>
+      <select id="ticket-status" value={item.ticket_status} disabled={busy}
+        onChange={(event) => update(event.target.value)}>
+        {Object.entries(ticketStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+      {error && <p role="alert">{error}</p>}
+      <h3><Icon name="note-pencil" /> {demo ? 'Sample report' : 'AI draft for staff review'}</h3>
+      {item.report ? <dl>
+        <div><dt>Summary</dt><dd>{item.report.summary}</dd></div>
+        <div><dt>What to verify</dt><dd>{item.report.verification}</dd></div>
+        {item.report.suggested_response && <div><dt>Suggested response</dt><dd>{item.report.suggested_response}</dd></div>}
+      </dl> : <p>{reportsEnabled ? 'Report pending. Review the sensor evidence while it is prepared.'
+        : 'AI reports are disabled. Review the sensor evidence below.'}</p>}
+    </section>
+  );
+}
+
+function AlertDetails({ item, panelRef, reportsEnabled, demo, refresh }) {
   const type = sources[item?.source] ?? unknownSource;
   const detected = parseDate(item?.detected_at);
   const stored = parseDate(item?.stored_at);
@@ -110,7 +159,7 @@ function AlertDetails({ item, panelRef }) {
   return (
     <aside className="panel details" aria-label="Alert details" ref={panelRef}>
       <div className="panel-heading details-heading">
-        <h2>Alert details</h2>
+        <h2>Ticket details</h2>
         <Icon name="info" />
       </div>
       {item ? (
@@ -122,9 +171,12 @@ function AlertDetails({ item, panelRef }) {
           </div>
           <dl className="metadata">
             <div><dt><Icon name="cpu" /> Device</dt><dd>{item.device_id}</dd></div>
+            <div><dt><Icon name="broadcast" /> Sensor ID</dt><dd>{item.sensor_id ?? 'Not recorded'}</dd></div>
+            <div><dt><Icon name="map-pin" /> Location</dt><dd>{item.location ?? 'Not recorded'}</dd></div>
             <div><dt><Icon name="clock" /> Detected</dt><dd>{detected ? `${dateFormat.format(detected)} · ${clockFormat.format(detected)}` : 'Unavailable'}</dd></div>
             <div><dt><Icon name="cloud-check" /> Stored</dt><dd>{stored ? `${dateFormat.format(stored)} · ${clockFormat.format(stored)}` : 'Unavailable'}</dd></div>
           </dl>
+          <TicketReview key={item.id} item={item} reportsEnabled={reportsEnabled} demo={demo} refresh={refresh} />
           <div className="evidence">
             <h3><Icon name="wave-sine" /> Model evidence</h3>
             <dl>
@@ -132,6 +184,9 @@ function AlertDetails({ item, panelRef }) {
               {evidence.model_label && <div><dt>Model label</dt><dd>{evidence.model_label}</dd></div>}
               {typeof evidence.model_score === 'number' && <div><dt>Model score</dt><dd className="score">{evidence.model_score.toFixed(2)}</dd></div>}
               {typeof evidence.distance === 'number' && <div><dt>Model distance</dt><dd className="score">{evidence.distance.toFixed(2)}</dd></div>}
+              {typeof evidence.margin_gap === 'number' && <div><dt>Decision margin gap</dt><dd className="score">{evidence.margin_gap.toFixed(2)}</dd></div>}
+              {Object.entries(evidence.scores ?? {}).map(([label, score]) =>
+                <div key={label}><dt>{title(label)} score</dt><dd className="score">{score.toFixed(2)}</dd></div>)}
               {evidence.trigger_sensor && <div><dt>Trigger sensor</dt><dd>{evidence.trigger_sensor.toUpperCase()}</dd></div>}
               {evidence.window_samples && <div><dt>Window</dt><dd>{evidence.window_samples} samples</dd></div>}
               {evidence.possible_subtype && <div><dt>Possible subtype</dt><dd>{evidence.possible_subtype}</dd></div>}
@@ -145,16 +200,23 @@ function AlertDetails({ item, panelRef }) {
   );
 }
 
-function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRange, emptyMessage, total }) {
-  const heading = alerts.length === 1 ? '1 alert' : `${alerts.length} alerts`;
+function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRange, status, onStatus, emptyMessage, total }) {
+  const heading = alerts.length === 1 ? '1 ticket' : `${alerts.length} tickets`;
   return (
     <section className="panel feed" aria-label="Alert feed">
       <div className="panel-heading">
-        <div><h2>Alert feed</h2><p>{heading}{total !== alerts.length && ` of ${total} recent`}</p></div>
+        <div><h2>Ticket queue</h2><p>{heading}{total !== alerts.length && ` of ${total} recent`}</p></div>
         <div className="filters">
           <label className="search"><Icon name="magnifying-glass" />
             <input aria-label="Search alerts" placeholder="Search alerts…" type="search"
               value={search} onChange={(event) => onSearch(event.target.value)} />
+          </label>
+          <label className="range">
+            <select aria-label="Ticket status filter" value={status} onChange={(event) => onStatus(event.target.value)}>
+              <option value="all">All statuses</option>
+              {Object.entries(ticketStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+            <Icon name="caret-down" />
           </label>
           <label className="range"><Icon name="calendar-blank" />
             <select aria-label="Date range" value={range} onChange={(event) => onRange(event.target.value)}>
@@ -166,7 +228,7 @@ function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRang
       </div>
       {alerts.length ? (
         <table>
-          <thead><tr><th scope="col">Alert</th><th scope="col">Device</th><th scope="col" aria-sort="descending">Detected</th><th scope="col">Status</th></tr></thead>
+          <thead><tr><th scope="col">Alert</th><th scope="col">Device</th><th scope="col">Detected</th><th scope="col">Ticket status</th></tr></thead>
           <tbody>
             {alerts.map((item) => {
               const detected = parseDate(item.detected_at);
@@ -175,7 +237,7 @@ function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRang
               return (
                 <tr key={item.id} className={active ? 'selected' : ''} onClick={() => onSelect(item.id)}>
                   <th scope="row">
-                    <button className="row-alert" aria-pressed={active}>
+                    <button type="button" className="row-alert" aria-pressed={active}>
                       <span className={`icon-box ${type.color}`}><Icon name={type.icon} /></span>
                       <span><strong>{title(item.label)}</strong><small>{type.singular}{item.synthetic ? ' · Demo' : ''}</small></span>
                     </button>
@@ -183,7 +245,7 @@ function AlertFeed({ alerts, selected, onSelect, search, onSearch, range, onRang
                   <td><span className="device-tag">{item.device_id}</span></td>
                   <td>{detected ? <time dateTime={item.detected_at}>{clockFormat.format(detected)}
                     <small>{dateFormat.format(detected)}</small></time> : 'Unavailable'}</td>
-                  <td><Status value={item.status} /></td>
+                  <td><Status value={item.ticket_status} /></td>
                 </tr>
               );
             })}
@@ -201,11 +263,12 @@ function App() {
   const [source, setSource] = useState('all');
   const [search, setSearch] = useState('');
   const [range, setRange] = useState('all');
+  const [status, setStatus] = useState('all');
   const [selection, setSelection] = useState(null);
   const details = useRef(null);
   function selectAlert(id) {
     setSelection(id);
-    if (window.matchMedia('(max-width: 1040px)').matches) {
+    if (globalThis.matchMedia('(max-width: 1040px)').matches) {
       details.current?.scrollIntoView({ block: 'nearest' });
     }
   }
@@ -216,15 +279,16 @@ function App() {
     const query = search.trim().toLowerCase();
     const cutoff = range === 'all' ? -Infinity : Date.now() - Number(range) * 86_400_000;
     return rows.filter((item) => (source === 'all' || item.source === source)
+      && (status === 'all' || item.ticket_status === status)
       && (range === 'all' || Date.parse(item.detected_at) >= cutoff)
-      && [item.label.replaceAll('_', ' '), item.device_id, item.status, item.id]
+      && [item.label.replaceAll('_', ' '), item.device_id, item.sensor_id ?? '', item.location ?? '', item.status, item.id]
         .some((value) => value.toLowerCase().includes(query)));
-  }, [rows, source, range, search]);
+  }, [rows, source, range, search, status]);
   const selected = visible.find((item) => item.id === selection) ?? visible[0];
   let empty = ['No alerts yet', 'Alerts from your devices will appear here once Firestore receives them.'];
   if (offline) empty = ['Alert feed unavailable', 'Check the dashboard server connection and try refreshing.'];
   else if (feed?.state !== 'ready') empty = ['Connecting to Firestore', 'Looking for recent alerts.'];
-  else if (source !== 'all' || search.trim() || range !== 'all') empty = ['No matching alerts', 'Try a different search, source, or date range.'];
+  else if (source !== 'all' || search.trim() || range !== 'all' || status !== 'all') empty = ['No matching tickets', 'Try changing your filters.'];
 
   return (
     <div className="layout">
@@ -232,21 +296,21 @@ function App() {
       <main>
         <header className="page-heading">
           <div>
-            <h1>Alert dashboard</h1>
-            <p>Sound and scent events from your BlockScope devices.</p>
+            <h1>Live incident tickets</h1>
+            <p>Review sound and scent detections from your BlockScope devices.</p>
           </div>
           <div className="header-actions">
             <span className={`feed-status ${offline ? 'offline' : demo ? 'demo' : feed?.state === 'ready' ? 'live' : ''}`}>
               <span />{offline ? 'Disconnected' : demo ? 'Demo data' : feed?.state === 'ready' ? 'Firestore live' : 'Connecting'}
             </span>
-            <button className="refresh" onClick={refresh} disabled={refreshing}>
+            <button type="button" className="refresh" onClick={refresh} disabled={refreshing}>
               <Icon name="arrows-clockwise" />{refreshing ? 'Refreshing' : 'Refresh'}
             </button>
           </div>
         </header>
         {offline && <div role="status" className="notice"><Icon name="warning-circle" />
           Firestore feed unavailable. {rows.length > 0 ? 'Showing the last retrieved alerts. ' : ''}
-          Check the server log and Google Cloud credentials.</div>}
+          {feed?.hint ?? 'Check the server log and Google Cloud credentials.'}</div>}
         <section className="metrics" aria-label="Recent alert counts">
           {Object.entries(sources).map(([key, item]) => {
             const total = key === 'all' ? rows.length : rows.filter((row) => row.source === key).length;
@@ -262,8 +326,9 @@ function App() {
         </section>
         <div className="content-grid">
           <AlertFeed alerts={visible} selected={selected} onSelect={selectAlert} search={search} onSearch={setSearch}
-            range={range} onRange={setRange} emptyMessage={empty} total={rows.length} />
-          <AlertDetails item={selected} panelRef={details} />
+            range={range} onRange={setRange} status={status} onStatus={setStatus}
+            emptyMessage={empty} total={rows.length} />
+          <AlertDetails item={selected} panelRef={details} reportsEnabled={feed?.reportsEnabled} demo={demo} refresh={refresh} />
         </div>
       </main>
     </div>
