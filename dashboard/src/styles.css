@@ -222,4 +222,4 @@ body:has(.details[open]) { overflow: hidden; }
   .row-alert strong { font-size: .78rem; }
   .review-status { font-size: .69rem; padding-inline: 4px; }
 }
-.alert-photo { display: block; width: 100%; height: auto; margin: 8px 0 4px; border-radius: 6px; }
+.alert-photo { display: block; width: 100%; height: auto; margin: 8px 0 4px; border-radius: 6px; transform: rotate(180deg); }
