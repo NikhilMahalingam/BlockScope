@@ -151,6 +151,17 @@ function TicketReview({ item, reportsEnabled, demo, refresh }) {
   );
 }
 
+function AlertPhoto({ item }) {
+  const [failed, setFailed] = useState(false);
+  return <section className="evidence">
+    <h3><Icon name="camera" /> Alert photo</h3>
+    {!item.hasPhoto ? <p>No photo was attached to this alert.</p> :
+      failed ? <p>Couldn’t load the photo. <button onClick={() => setFailed(false)}>Retry</button></p> :
+      <img className="alert-photo" src={`/api/alerts/${encodeURIComponent(item.id)}/photo`}
+        alt={`Camera snapshot for the ${item.label} alert`} onError={() => setFailed(true)} />}
+  </section>;
+}
+
 function AlertDetails({ item, panelRef, reportsEnabled, demo, refresh }) {
   const type = sources[item?.source] ?? unknownSource;
   const detected = parseDate(item?.detected_at);
@@ -177,6 +188,7 @@ function AlertDetails({ item, panelRef, reportsEnabled, demo, refresh }) {
             <div><dt><Icon name="cloud-check" /> Stored</dt><dd>{stored ? `${dateFormat.format(stored)} · ${clockFormat.format(stored)}` : 'Unavailable'}</dd></div>
           </dl>
           <TicketReview key={item.id} item={item} reportsEnabled={reportsEnabled} demo={demo} refresh={refresh} />
+          <AlertPhoto key={item.id} item={item} />
           <div className="evidence">
             <h3><Icon name="wave-sine" /> Model evidence</h3>
             <dl>

@@ -39,6 +39,7 @@ export function toAlert(document) {
     evidence,
     ticket_status: ticketStatuses.includes(data.ticket_status) ? data.ticket_status : 'open',
     report: readReport(data.report),
+    hasPhoto: data.photo?.content_type === 'image/jpeg',
   };
 }
 
@@ -152,6 +153,11 @@ export function createFeed({ projectId, demo, reportConfig }) {
   watch();
   return {
     read: () => current,
+    async readPhoto(id) {
+      const snapshot = await events.doc(id).collection('photos').doc('snapshot').get();
+      const jpeg = snapshot.get('jpeg');
+      return snapshot.get('content_type') === 'image/jpeg' && Buffer.isBuffer(jpeg) ? jpeg : null;
+    },
     subscribe,
     updateTicket: (id, expected, status) => current.state !== 'ready' ? 503 : db.runTransaction(async (transaction) => {
       const ref = events.doc(id);

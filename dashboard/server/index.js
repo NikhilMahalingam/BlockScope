@@ -31,6 +31,18 @@ app.use('/api', (request, response, next) => {
 app.get('/api/alerts', (_request, response) => {
   response.json(feed.read());
 });
+app.get('/api/alerts/:id/photo', async (request, response) => {
+  const { id } = request.params;
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id) || demo) return response.sendStatus(404);
+  try {
+    const jpeg = await feed.readPhoto(id);
+    if (!jpeg) return response.sendStatus(404);
+    response.set('X-Content-Type-Options', 'nosniff').type('image/jpeg').send(jpeg);
+  } catch (error) {
+    console.error('Alert photo:', id, error.message);
+    response.sendStatus(503);
+  }
+});
 const streams = new Set();
 app.get('/api/alerts/live', (_request, response) => {
   response.set({ 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });

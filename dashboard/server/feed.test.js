@@ -21,7 +21,7 @@ test('the API only exposes the alert schema and serializes Firestore timestamps'
     source: 'acoustic', label: 'siren', device_id: 'pi_001', status: 'unverified', synthetic: false,
     sensor_id: 'pi_001:acoustic', location: 'West lab',
     evidence: { model: 'yamnet', model_score: .89 },
-    ticket_status: 'open', report: null,
+    ticket_status: 'open', report: null, hasPhoto: false,
   });
   const legacy = toAlert({ id: 'old-event', data: () => ({ device_id: 'pi_001' }) });
   assert.equal(legacy.sensor_id, null);
