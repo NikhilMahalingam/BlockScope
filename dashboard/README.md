@@ -58,6 +58,30 @@ npm start
 
 The default model is `gpt-4.1-mini-2025-04-14`. Set `OPENAI_REPORT_MODEL` to override it. BlockScope sends the detection source, label, timestamp, and model evidence. The model drafts a summary, details for staff to verify, and an optional suggested response. Sensor detections are unverified, and staff decide what action to take. A single dashboard process handles reports one at a time and can draft reports for any of the latest 100 tickets missing one, including tickets already present at startup. Failed requests retry in the background.
 
+## Enable Twilio SMS alerts
+
+On the dashboard host, create an API key with permission to create messages and use a Twilio SMS sender for that account. Configure a recipient who has agreed to receive these texts. If the Twilio account is on a trial, verify the recipient in Twilio. [Twilio API keys](https://www.twilio.com/docs/iam/api-keys) · [Twilio Messages API](https://www.twilio.com/docs/messaging/api/message-resource#create-a-message-resource)
+
+Create `dashboard/.env.twilio` locally with these settings. The local file is ignored by Git. Keep it private and fill in the values using your own Twilio console.
+
+```dotenv
+BLOCKSCOPE_SMS_ENABLED=1
+TWILIO_ACCOUNT_SID=
+TWILIO_API_KEY_SID=
+TWILIO_API_KEY_SECRET=
+TWILIO_FROM_NUMBER=
+TWILIO_TO_NUMBER=
+```
+
+Use international format with a leading `+` for both phone numbers. From the dashboard directory, build the frontend and launch the server with the private configuration:
+
+```sh
+npm run build
+node --env-file=.env.twilio server/index.js
+```
+
+New live alerts reaching Firestore while the dashboard server is running send a short, unverified-alert text. Existing alerts, synthetic events, and emulator events are skipped. A Firestore transaction records the attempt on the ticket to prevent repeats. Ticket details show whether Twilio accepted the request. For a failed or uncertain submission, check Twilio’s Messaging Logs before sending again. [Twilio message status](https://www.twilio.com/docs/messaging/guides/track-outbound-message-status)
+
 ## Give staff access
 
 The server binds to loopback. For staff access, run the built site behind an HTTPS reverse proxy that requires staff authentication for every path, including the API and the event stream. Configure that proxy to preserve the public Host header, disable response buffering on `/api/alerts/live`, and keep streaming connections open. Set `DASHBOARD_ORIGIN` to the resulting public HTTPS origin, such as `https://blockscope.example.org`. Everyone authorized by that proxy can view and update tickets. For a private test, a staff member with SSH access can instead forward port 4173 from the dashboard host.

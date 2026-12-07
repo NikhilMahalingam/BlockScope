@@ -3,6 +3,7 @@ import { GoogleAuth } from 'google-auth-library';
 import process from 'node:process';
 import { demoAlerts } from './demo.js';
 import { draftReport, readReport } from './reports.js';
+import { createSmsNotifier } from './sms.js';
 
 export const LIMIT = 100;
 export const ticketStatuses = ['open', 'in_review', 'resolved'];
@@ -25,6 +26,7 @@ export function toAlert(document) {
     .filter(([label, score]) => /^[a-z0-9_-]{1,60}$/.test(label) && Number.isFinite(score));
   if (scores.length) evidence.scores = Object.fromEntries(scores.slice(0, 15));
   const string = (key, fallback) => typeof data[key] === 'string' ? data[key].slice(0, 256) : fallback;
+  const smsState = data.sms_notification?.state;
   return {
     id: document.id,
     source: string('source', 'unknown'),
@@ -40,10 +42,11 @@ export function toAlert(document) {
     ticket_status: ticketStatuses.includes(data.ticket_status) ? data.ticket_status : 'open',
     report: readReport(data.report),
     hasPhoto: data.photo?.content_type === 'image/jpeg',
+    ...(['submitting', 'submitted', 'failed', 'unknown'].includes(smsState) && { smsState }),
   };
 }
 
-export function createFeed({ projectId, demo, reportConfig }) {
+export function createFeed({ projectId, demo, reportConfig, smsConfig }) {
   const listeners = new Set();
   const subscribe = (listener) => {
     listeners.add(listener);
@@ -86,6 +89,9 @@ export function createFeed({ projectId, demo, reportConfig }) {
   let retry;
   let closed = false;
   const shutdown = new AbortController();
+  const sms = smsConfig && !process.env.FIRESTORE_EMULATOR_HOST
+    ? createSmsNotifier({ db, config: smsConfig, signal: shutdown.signal })
+    : null;
   const retryAfter = new Map();
   let reportTask;
   let reportTimer;
@@ -147,6 +153,7 @@ export function createFeed({ projectId, demo, reportConfig }) {
       };
       publish();
       queueReport();
+      sms?.observe(snapshot);
     }, (error) => retryWatch(error, `Check Firestore project ${projectId} with npm run check:firestore on the dashboard host.`));
   }
 
@@ -173,7 +180,7 @@ export function createFeed({ projectId, demo, reportConfig }) {
       clearTimeout(retry);
       clearTimeout(reportTimer);
       unsubscribe?.();
-      await reportTask;
+      await Promise.all([reportTask, sms?.drain()]);
       await db.terminate();
     },
   };
