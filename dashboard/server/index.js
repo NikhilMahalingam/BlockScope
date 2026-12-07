@@ -2,6 +2,7 @@ import express from 'express';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { createFeed, ticketStatuses } from './feed.js';
+import { readSmsConfig } from './sms.js';
 
 const demo = process.argv.includes('--demo');
 const development = process.argv.includes('--dev');
@@ -94,7 +95,8 @@ const apiKey = process.env.OPENAI_API_KEY?.trim();
 const reportConfig = apiKey
   ? { apiKey, model: process.env.OPENAI_REPORT_MODEL || 'gpt-4.1-mini-2025-04-14' }
   : null;
-const feed = createFeed({ projectId, demo, reportConfig });
+const smsConfig = demo ? null : readSmsConfig();
+const feed = createFeed({ projectId, demo, reportConfig, smsConfig });
 const server = app.listen(port, '127.0.0.1', () => {
   console.log(`BlockScope ${demo ? 'demo' : 'dashboard'} at http://127.0.0.1:${port}`);
 });

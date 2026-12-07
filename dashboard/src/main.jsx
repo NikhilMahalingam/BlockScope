@@ -12,6 +12,12 @@ const sources = {
 const unknownSource = { singular: 'Unknown source', icon: 'bell', color: 'green' };
 const ranges = { all: 'All time', 1: 'Last 24 hours', 7: 'Last 7 days', 30: 'Last 30 days' };
 const ticketStatuses = { open: 'Open', in_review: 'In review', resolved: 'Resolved' };
+const smsLabels = {
+  submitting: 'Submitting to Twilio',
+  submitted: 'Accepted by Twilio',
+  failed: 'Rejected by Twilio',
+  unknown: 'Check Twilio logs',
+};
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 const clockFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const title = (value) => String(value).replaceAll('_', ' ').replace(/^./, (char) => char.toUpperCase());
@@ -220,6 +226,9 @@ function AlertDetails({ item, reportsEnabled, demo, onClose, onStatusSaved }) {
               <div><dt><Icon name="clock" /> Detected</dt><dd>{detected ? `${dateFormat.format(detected)} · ${clockFormat.format(detected)}` : 'Unavailable'}</dd></div>
               <div><dt><Icon name="cloud-check" /> Stored</dt><dd>{stored ? `${dateFormat.format(stored)} · ${clockFormat.format(stored)}` : 'Unavailable'}</dd></div>
             </dl>
+            {item.smsState && <dl className="metadata"><div>
+              <dt>SMS alert</dt><dd>{smsLabels[item.smsState]}</dd>
+            </div></dl>}
             <TicketReview item={item} reportsEnabled={reportsEnabled} demo={demo} onStatusSaved={onStatusSaved} />
             <AlertPhoto key={item.id} item={item} />
             <div className="evidence">

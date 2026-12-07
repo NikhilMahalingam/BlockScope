@@ -26,6 +26,11 @@ test('the API only exposes the alert schema and serializes Firestore timestamps'
   const legacy = toAlert({ id: 'old-event', data: () => ({ device_id: 'pi_001' }) });
   assert.equal(legacy.sensor_id, null);
   assert.equal(legacy.location, null);
+  const texted = toAlert({ id: 'texted', data: () => ({
+    sms_notification: { state: 'submitted', message_sid: 'provider-reference' },
+  }) });
+  assert.equal(texted.smsState, 'submitted');
+  assert.equal(texted.sms_notification, undefined);
 });
 
 test('demo mode provides a separate, explicitly synthetic feed', async () => {
