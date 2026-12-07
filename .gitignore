@@ -13,7 +13,6 @@ venv/
 dataset_dashboard.html
 
 # Local training recordings
-blockscope-profile-recordings/
 blockscope-recordings/
 
 # Credentials and environment
