@@ -49,3 +49,23 @@ RULES = {
 }
 
 WATCHED_LABELS = frozenset(label for rule in RULES.values() for label in rule.all_labels)
+
+SCENT_RULES = {
+    "smoke": {
+        "confidence": 0.85,
+        "duration_s": 30,
+        "release_s": 45,
+    },
+
+    "garbage": {
+        "confidence": 0.80,
+        "duration_s": 60,
+        "release_s": 60,
+    },
+
+    "ammonia": {
+        "confidence": 0.85,
+        "duration_s": 30,
+        "release_s": 45,
+    },
+}
