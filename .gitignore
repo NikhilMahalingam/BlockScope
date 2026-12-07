@@ -1,1 +1,21 @@
 commands.md
+# Python environment and cache
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Compiled libraries
+*.so
+*.o
+
+# Generated visualizations
+dataset_dashboard.html
+
+# Local training recordings
+blockscope-profile-recordings/
+blockscope-recordings/
+
+# Credentials and environment
+.env
+*service-account*.json
